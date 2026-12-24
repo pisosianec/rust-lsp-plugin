@@ -80,6 +80,8 @@ fn cargo_features_follow_the_root_and_both_lsp_configuration_paths() -> Result<(
             assert!(options["cargo"].get("features").is_none());
             assert!(options["cargo"].get("extraArgs").is_none());
         }
+        // Each case checks initialization rather than an implicit refresh.
+        server.state().evict_idle(Duration::ZERO);
     }
     drop(server);
     remove_temp_workspace(&root);
@@ -168,8 +170,6 @@ fn reload_updates_cargo_settings_without_dropping_open_buffers() -> Result<(), B
         server
             .state()
             .with_workspace_session(&root, "reload_workspace", |session| {
-                session.reload_workspace()?;
-                assert!(session.wait_until_loaded(Duration::from_secs(2)));
                 assert_eq!(
                     session.document(&source)?.unwrap().text(),
                     "pub fn unsaved() {}"
@@ -216,21 +216,17 @@ fn reload_updates_cargo_settings_without_dropping_open_buffers() -> Result<(), B
 
     // An ordinary request can arrive between the write and the explicit reload.
     fs::write(&config, &both)?;
-    let refreshed = server
+    let stale = server
         .state()
-        .with_workspace_session(&root, "request", |session| {
-            assert_eq!(
-                session.document(&source)?.unwrap().text(),
-                "pub fn unsaved() {}"
-            );
-            session.request("state", Value::Null)
-        })?;
+        .with_workspace_session(&root, "references", |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(stale.kind, ServerErrorKind::NotReady);
+    assert!(stale.message.contains("reload_workspace"));
+    let refreshed = reload()?;
     assert_eq!(refreshed["pid"], state["pid"]);
+    assert_eq!(refreshed["reload_workspace_requests"], 7);
+    assert_eq!(refreshed["rebuild_proc_macro_requests"], 0);
     assert_eq!(reloaded_settings(&refreshed, 6)["cargo"]["features"], "all");
-    assert_eq!(
-        reloaded_settings(&reload()?, 6),
-        reloaded_settings(&refreshed, 6)
-    );
     drop(server);
     remove_temp_workspace(&root);
     Ok(())
@@ -412,7 +408,9 @@ fn compatibility_tracks_effective_settings_and_launch_inputs() -> Result<(), Box
         &config,
         "cargo.features = ['a', 'b']\ncargo.extraArgs = ['--profile=analysis']",
     )?;
-    pid(&state, &root)?;
+    assert_eq!(pid(&state, &root).unwrap_err().kind, ServerErrorKind::NotReady);
+    state.with_workspace_session(&root, "reload_workspace", |_| Ok(()))?;
+    assert_eq!(pid(&state, &root)?, first);
     fs::write(
         root.join("rust-toolchain.toml"),
         "[toolchain]\nchannel = 'stable'",
@@ -431,7 +429,7 @@ fn compatibility_tracks_effective_settings_and_launch_inputs() -> Result<(), Box
     pid(&state, &root)?;
     assert_eq!(
         fs::read_to_string(root.join("mock-starts"))?.lines().count(),
-        6
+        5
     );
     drop(state);
     remove_temp_workspace(&root);
@@ -673,6 +671,94 @@ impl Connection {
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn overlapping_mcp_reloads_share_one_pass_per_revision() -> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let root = create_temp_workspace("reload-queue");
+    fs::create_dir(root.join("member"))?;
+    fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['member']")?;
+    let member = root.join("member/Cargo.toml");
+    fs::write(&member, "[package]\nname = 'one'")?;
+    let mut a = Connection::connect(host.new_client()).await;
+    let mut b = Connection::connect(host.new_client()).await;
+    let args = json!({ "workspace_root": root });
+    let inspect = || {
+        let state = host.state();
+        let path = root.clone();
+        tokio::task::spawn_blocking(move || {
+            state.with_workspace_session(path, "request", |session| {
+                session.request("state", Value::Null)
+            })
+        })
+    };
+    let initial = inspect().await??;
+    let (first, second) = tokio::join!(
+        a.tool("reload_workspace", args.clone()),
+        b.tool("reload_workspace", args.clone())
+    );
+    assert_eq!(first, second);
+    assert_eq!(inspect().await??["reload_workspace_requests"], 1);
+
+    // A later call always runs. A change during the gated call is covered
+    // even if no other client sends an explicit reload for that change.
+    for (path, text, count) in [
+        (&member, "[package]\nname = 'two'", 3),
+        (&root.join("rust-analyzer.toml"), "cargo.features = 'all'", 5),
+    ] {
+        fs::write(root.join("mock-hold-reload"), "")?;
+        let edit = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !root.join("mock-reloading").exists() {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            fs::write(path, text).unwrap();
+            fs::remove_file(root.join("mock-reloading")).unwrap();
+            fs::remove_file(root.join("mock-hold-reload")).unwrap();
+        };
+        tokio::join!(a.tool("reload_workspace", args.clone()), edit);
+        let state = inspect().await??;
+        assert_eq!(state["pid"], initial["pid"]);
+        assert_eq!(state["reload_workspace_requests"], count);
+        assert_eq!(state["rebuild_proc_macro_requests"], 0);
+    }
+    let state = inspect().await??;
+    assert_eq!(reloaded_settings(&state, 1)["cargo"]["features"], "all");
+    a.disconnect().await;
+    b.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[test]
+fn replaced_configuration_cannot_complete_another_generations_reload() -> Result<(), Box<dyn Error>> {
+    let state = configured_server().state();
+    let root = create_temp_workspace("reload-generation");
+    let first = pid(&state, &root)?;
+    fs::write(root.join("mock-hold-reload"), "")?;
+    thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let old = scope.spawn(|| state.with_workspace_session(&root, "reload_workspace", |_| Ok(())));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("mock-reloading").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        state.set_workspace_session_config(mock_config().env("RUSTFLAGS", "-Cdebuginfo=0"));
+        fs::remove_file(root.join("mock-hold-reload"))?;
+        let current = state.with_workspace_session(&root, "reload_workspace", |session| {
+            session.request("state", Value::Null)
+        })?;
+        assert_eq!(old.join().unwrap().unwrap_err().kind, ServerErrorKind::NotReady);
+        assert_ne!(current["pid"], first);
+        assert_eq!(current["reload_workspace_requests"], 1);
+        Ok(())
+    })?;
+    drop(state);
+    remove_temp_workspace(&root);
+    Ok(())
 }
 
 #[tokio::test]

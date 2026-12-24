@@ -381,6 +381,18 @@ fn main() -> io::Result<()> {
             }
             (Some("rust-analyzer/reloadWorkspace"), Some(id)) => {
                 reload_workspace_requests += 1;
+                if std::env::var_os("MOCK_REGISTRY").is_some()
+                    && Path::new("mock-hold-reload").exists()
+                {
+                    fs::write("mock-reloading", "")?;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Path::new("mock-hold-reload").exists() {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, "reload gate"));
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 write_message(
                     &mut writer,
                     &json!({

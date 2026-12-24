@@ -201,14 +201,32 @@ LSP document takes precedence over disk until it is closed.
 
 All three paths use the same validated features and profile. Feature order
 and duplicates do not affect compatibility. After changing or removing
-either setting or the file, call `reload_workspace`. This updates the running
-session without closing open documents. If another request arrives first,
-it starts a new session or reloads in place when documents are open.
-Invalid settings leave the previous session intact. Check the
+either setting or the file, call `reload_workspace` for each affected view.
+This updates the running session without closing open documents. A request
+that detects different Cargo settings on a compatible warm session returns
+`not_ready` with guidance to reload. Invalid settings leave the previous
+session intact. Ordinary navigation sends no reload or macro rebuild.
+Only `rebuild_proc_macros` requests the latter. Check the
 document's enabled cfgs using `analyzer_status`. With VkZ's settings,
 `workspace_symbols` should find `active_fixture` in Core and `Destination` in
 `WindowsCli/src/music/recording.rs`. The analyzer still uses the active
 target. Check mutually exclusive branches in separate configurations.
+
+Overlapping `reload_workspace` calls share a completion only on the same
+live analyzer, host configuration, launch inputs, effective Cargo settings
+and project revision. A later call always runs. The synchronous registry
+callback for this operation observes the result after the registry reloads.
+Document mutations and explicit macro rebuilds invalidate prior completions.
+
+Explicit reloads compare the root `Cargo.toml`, `Cargo.lock`,
+`rust-project.json` and in-tree member manifests before and after the
+request. Sampling is limited to 8 MiB and 1024 member entries, including
+one-level patterns such as `crates/*`. Unsupported patterns, unreadable
+descriptors or exceeded limits disable sharing for that revision. There is
+no recursive scan. Other source updates remain with the server watcher.
+One additional pass covers an observed change during reload. Continued
+changes or replacement of the launch inputs require a fresh explicit call.
+No completion is published from a failed or superseded reload.
 
 ## Navigation on Windows
 

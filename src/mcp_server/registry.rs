@@ -1,5 +1,7 @@
 //! One saved analyzer per root and a separate document view per connection and root.
 
+mod reload;
+
 use super::identity::{LaunchIdentity, root_key};
 use super::{
     CloseDocumentSummary, LOADING_RETRY_TIMEOUT, RELOAD_WORKSPACE, ServerError,
@@ -192,10 +194,12 @@ struct LiveSession {
     launch: LaunchIdentity,
     settings: CargoSettings,
     session: WorkspaceSession,
+    last_reload: Option<reload::Completion>,
 }
 
 pub(super) enum Operation {
     Workspace(&'static str),
+    Reload,
     Open,
     Close,
     Document(&'static str, PathBuf),
@@ -210,6 +214,7 @@ impl From<&'static str> for Operation {
 impl Operation {
     fn name(&self) -> &'static str {
         match self {
+            Self::Reload => RELOAD_WORKSPACE,
             Self::Open => "open_document",
             Self::Close => "close_document",
             Self::Workspace(name) | Self::Document(name, _) => name,
@@ -219,7 +224,7 @@ impl Operation {
     // Decide after acquiring this client's queue, so a preceding open or close
     // takes effect even for queries targeting a different file.
     fn uses_saved(&self, view: &Entry) -> bool {
-        matches!(self, Self::Workspace(_)) && !view.has_documents()
+        matches!(self, Self::Workspace(_) | Self::Reload) && !view.has_documents()
     }
 }
 
@@ -401,6 +406,7 @@ impl ServerState {
     }
 
     /// Synchronous entry point for blocking callers, including the mock launcher.
+    /// For `reload_workspace`, the callback observes the completed reload.
     pub fn with_workspace_session<T, F>(
         &self,
         root: impl AsRef<Path>,
@@ -412,6 +418,7 @@ impl ServerState {
     {
         let request = match operation {
             "open_document" => Operation::Open,
+            RELOAD_WORKSPACE => Operation::Reload,
             _ => Operation::Workspace(operation),
         };
         let reservation = self.reserve(root.as_ref(), self.config()?, Instant::now())?;
@@ -451,6 +458,14 @@ impl ServerState {
     ) -> Result<CloseDocumentSummary, ServerError> {
         self.run_queued(root, Operation::Close, move |entry| entry.close(path))
             .await
+    }
+
+    pub(super) async fn reload_workspace(
+        self: &Arc<Self>,
+        root: PathBuf,
+    ) -> Result<(), ServerError> {
+        // The registry owns the entire reload, including any changed settings.
+        self.run_queued(root, Operation::Reload, |_| Ok(())).await
     }
 
     async fn run_queued<T, F>(
@@ -517,10 +532,13 @@ impl ServerState {
             && live.launch == launch
         {
             let changed = !live.settings.equivalent(&settings);
-            if !changed || reload || live.session.has_documents() {
-                ensure_ready(&mut live.session)?;
-                return Ok(changed.then_some(settings));
+            if changed && !reload {
+                return Err(ServerError::not_ready(
+                    "workspace Cargo settings changed, call reload_workspace",
+                ));
             }
+            ensure_ready(&mut live.session)?;
+            return Ok(changed.then_some(settings));
         }
 
         self.registry().check(self.client, reservation)?;
@@ -585,7 +603,7 @@ impl ServerState {
         cancelled: impl Fn() -> bool,
         f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
     ) -> Result<T, ServerError> {
-        let reload = request.name() == RELOAD_WORKSPACE;
+        let reload = matches!(request, Operation::Reload);
         let update = if matches!(request, Operation::Close) {
             None
         } else {
@@ -600,24 +618,18 @@ impl ServerState {
             client.last_root = Some(reservation.root.clone());
         }
 
-        let changing_on_reload = reload && update.is_some();
-        if let Some(settings) = update {
-            let live = entry.live.as_mut().expect("session ready");
-            if let Err(error) = live.update(settings, reload) {
-                return Err(entry.failed(reservation, error));
-            }
-            // An explicit reload and its settings notification are one operation.
-            if !reload {
-                self.registry().check(self.client, reservation)?;
-                if cancelled() {
-                    return Err(ServerError::cancelled("workspace operation cancelled"));
-                }
-            }
+        if reload {
+            self.reload(reservation, entry, update)?;
+        } else if let Some(live) = &mut entry.live
+            && (!matches!(request, Operation::Workspace(_))
+                || request.name() == "rebuild_proc_macros")
+        {
+            // Never share across document mutations or other refresh operations.
+            live.last_reload = None;
         }
         let result = entry.dispatch(f);
         if entry.live.as_ref().is_some_and(|live| !live.healthy())
             || result.as_ref().is_err_and(transport_lost)
-            || (changing_on_reload && result.is_err())
         {
             return match result {
                 Err(error) => Err(entry.failed(reservation, error.into())),
@@ -678,19 +690,6 @@ impl LiveSession {
         self.session.phase() == WorkspaceSessionPhase::Ready && !self.session.is_disconnected()
     }
 
-    fn update(&mut self, settings: CargoSettings, reload: bool) -> Result<(), ServerError> {
-        self.session.update_cargo_settings(settings.clone())?;
-        self.settings = settings;
-        // An ordinary query may have arrived before the explicit reload.
-        if !reload {
-            self.session.reload_workspace()?;
-            self.session
-                .wait_until_loaded(self.config.workspace_loading_timeout);
-            ensure_ready(&mut self.session)?;
-        }
-        Ok(())
-    }
-
     fn start(
         reservation: &Reservation,
         launch: LaunchIdentity,
@@ -717,6 +716,7 @@ impl LiveSession {
             launch,
             settings,
             session,
+            last_reload: None,
         })
     }
 }

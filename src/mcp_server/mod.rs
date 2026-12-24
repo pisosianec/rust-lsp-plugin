@@ -992,18 +992,7 @@ impl RustAnalyzerMcpServer {
         &self,
         params: Parameters<WorkspaceRootInput>,
     ) -> Result<Json<MutatingToolResult<()>>, ErrorData> {
-        let workspace_root = params.0.workspace_root;
-        let loading_timeout = self
-            .state
-            .workspace_session_config()
-            .map(|c| c.workspace_loading_timeout)
-            .unwrap_or(DEFAULT_WORKSPACE_LOADING_TIMEOUT);
-        self.with_workspace_session_blocking(workspace_root, RELOAD_WORKSPACE, move |session| {
-            session.reload_workspace()?;
-            session.wait_until_loaded(loading_timeout);
-            Ok(())
-        })
-        .await?;
+        self.state.reload_workspace(params.0.workspace_root).await?;
 
         Ok(Json(MutatingToolResult {
             data: (),
