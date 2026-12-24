@@ -31,6 +31,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub use error::{ServerError, ServerErrorKind};
 use registry::Operation;
@@ -137,6 +138,7 @@ impl WorkspaceSessionConfig {
         program: &Path,
         workspace_root: &Path,
         settings: CargoSettings,
+        shutdown: Option<CancellationToken>,
     ) -> Result<WorkspaceSession, WorkspaceSessionError> {
         let mut builder = WorkspaceSessionBuilder::new(program, workspace_root)
             .args(&self.args)
@@ -152,7 +154,11 @@ impl WorkspaceSessionConfig {
             builder = builder.env(key, value);
         }
 
+        if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(crate::lsp_client::SessionError::Disconnected.into());
+        }
         let mut session = builder.spawn()?;
+        session.bind_shutdown(shutdown);
         let timeout = self.request_timeout.unwrap_or(DEFAULT_INITIALIZE_TIMEOUT);
         session.initialize_with_timeout(Some(timeout))?;
         session.wait_until_loaded(self.workspace_loading_timeout);
@@ -187,6 +193,15 @@ impl RustAnalyzerMcpServer {
     pub fn new() -> Self {
         Self {
             state: Arc::new(ServerState::default()),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Bind the entire registry to a trusted host's one-way shutdown signal.
+    /// The process supervisor owns the hard deadline for blocking I/O.
+    pub fn with_shutdown(shutdown: CancellationToken) -> Self {
+        Self {
+            state: Arc::new(ServerState::with_shutdown(shutdown)),
             tool_router: Self::tool_router(),
         }
     }
@@ -232,8 +247,21 @@ impl RustAnalyzerMcpServer {
         E: Error + Send + Sync + 'static,
     {
         let _connection = ConnectionGuard(self.state());
-        self.serve(transport).await?.waiting().await?;
-        Ok(())
+        let shutdown = self.state.shutdown();
+        let serve = async move {
+            self.serve(transport).await?.waiting().await?;
+            Ok(())
+        };
+        let Some(shutdown) = shutdown else {
+            return serve.await;
+        };
+        // Dropping rmcp's running service cancels only this connection and
+        // its request contexts. The host token never belongs to a transport.
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Ok(()),
+            result = serve => result,
+        }
     }
 }
 

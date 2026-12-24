@@ -13,8 +13,11 @@ use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const HOST_CANCEL_INTERVAL: Duration = Duration::from_millis(25);
+const HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn request_id_from_outgoing(id: u64) -> Result<RequestId, SessionError> {
     let id = i32::try_from(id).map_err(|_| SessionError::Protocol("request id overflow".into()))?;
@@ -204,6 +207,7 @@ impl SessionBuilder {
             request_timeout: self.request_timeout,
             shutdown_timeout: self.shutdown_timeout,
             shutdown_sent: AtomicBool::new(false),
+            host_shutdown: None,
         })
     }
 }
@@ -223,11 +227,57 @@ pub struct Session {
     request_timeout: Option<Duration>,
     shutdown_timeout: Duration,
     shutdown_sent: AtomicBool,
+    pub(super) host_shutdown: Option<CancellationToken>,
 }
 
 impl Session {
     pub(crate) fn is_terminated(&self) -> bool {
-        self.terminated.load(Ordering::SeqCst)
+        self.terminated.load(Ordering::SeqCst) || self.stopping()
+    }
+
+    fn stopping(&self) -> bool {
+        self.host_shutdown
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    // Both initialize and ordinary requests can be waiting on a silent child.
+    // Only daemon sessions slice active waits. Idle sessions have no timer.
+    pub(super) fn receive<T>(
+        &self,
+        rx: &Receiver<T>,
+        timeout: Option<Duration>,
+    ) -> Result<T, RecvTimeoutError> {
+        if self.host_shutdown.is_none() {
+            return match timeout {
+                Some(limit) => rx.recv_timeout(limit),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+        }
+        let start = Instant::now();
+        loop {
+            if self.stopping() {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let slice = timeout.map_or(HOST_CANCEL_INTERVAL, |limit| {
+                HOST_CANCEL_INTERVAL.min(limit.saturating_sub(start.elapsed()))
+            });
+            match rx.recv_timeout(slice) {
+                Err(RecvTimeoutError::Timeout) if timeout.is_none_or(|t| start.elapsed() < t) => {}
+                result => return result,
+            }
+        }
+    }
+
+    pub(super) fn shutdown_if_stopping(&mut self) {
+        if self.stopping() && !thread::panicking() {
+            // Allow just the final LSP shutdown/exit exchange. The native
+            // supervisor bounds blocked writes, reader joins and the total.
+            self.host_shutdown = None;
+            self.request_timeout = Some(HOST_SHUTDOWN_TIMEOUT);
+            self.shutdown_timeout = HOST_SHUTDOWN_TIMEOUT;
+            let _ = self.shutdown();
+        }
     }
 
     /// Takes ownership of the event receiver, if it has not already been taken.
@@ -278,7 +328,7 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         {
             let mut pending = self.pending.lock().expect("pending map poisoned");
-            if self.terminated.load(Ordering::SeqCst) {
+            if self.is_terminated() {
                 return Err(SessionError::Disconnected);
             }
             pending.insert(request_id, tx);
@@ -292,22 +342,21 @@ impl Session {
             return Err(error);
         }
 
-        match timeout {
-            Some(timeout) => match rx.recv_timeout(timeout) {
-                Ok(result) => result,
-                Err(RecvTimeoutError::Timeout) => {
-                    self.pending
-                        .lock()
-                        .expect("pending map poisoned")
-                        .remove(&request_id);
-                    Err(SessionError::RequestTimeout {
+        match self.receive(&rx, timeout) {
+            Ok(result) => result,
+            Err(error) => {
+                self.pending
+                    .lock()
+                    .expect("pending map poisoned")
+                    .remove(&request_id);
+                match error {
+                    RecvTimeoutError::Timeout => Err(SessionError::RequestTimeout {
                         method: method.to_owned(),
-                        timeout,
-                    })
+                        timeout: timeout.expect("only timed waits can expire"),
+                    }),
+                    RecvTimeoutError::Disconnected => Err(SessionError::Disconnected),
                 }
-                Err(RecvTimeoutError::Disconnected) => Err(SessionError::Disconnected),
-            },
-            None => rx.recv()?,
+            }
         }
     }
 
@@ -378,7 +427,7 @@ impl Session {
     }
 
     fn write_message(&self, message: &Message) -> Result<(), SessionError> {
-        if self.terminated.load(Ordering::SeqCst) {
+        if self.is_terminated() {
             return Err(SessionError::Disconnected);
         }
 

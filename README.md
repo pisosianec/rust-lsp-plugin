@@ -22,7 +22,7 @@ already dispatched can finish after cancellation.
 Use `new_client()` for each additional transport and `serve_connection`
 to bind its lifetime. Copies of `state()` refer to the same connection.
 Client identity is internal and independent of request IDs, MCP client
-metadata and the host's access policy. The stdio executable still serves
+metadata and the host's access policy. The default stdio executable serves
 one connection per process. Separate processes have separate registries.
 
 Use `open_document` for in-memory text. The first open starts a private
@@ -54,6 +54,45 @@ documents with their original URIs, language IDs and current versions.
 Failed startup or synchronization keeps those buffers for a later request.
 The failed operation is never replayed automatically. Closing a buffer
 requires neither a working analyzer nor valid Cargo settings.
+
+## Windows daemon lifetime
+
+The internal `--daemon` mode keeps a registry alive until its Codex Desktop
+owner exits. It accepts one initial stdio connection. Closing that connection
+releases private views and leaves saved analysis available in the host.
+Shared IPC and reconnection are still pending. Keep using the default command
+for ordinary stdio installations.
+
+Discovery walks the launch ancestry through wrappers, checking the Windows
+session, process creation order and liveness on open handles. It recognizes
+the packaged `OpenAI.Codex_2p2nqsd0c76g0` application at `app\Codex.exe`
+and follows consecutive desktop helpers to the outer app. A CLI executable
+with the same basename cannot identify the desktop owner. The host retains
+the verified process handle with query and synchronization rights. A missing
+or ambiguous chain, an unsupported installation or unavailable process
+containment leaves this launch in standalone stdio mode.
+
+Before launching any analyzer the daemon joins a private unnamed Windows
+[job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+with kill-on-close and no breakaway. Its only job handle is non-inheritable.
+An inherited job must already contain the owner and permit
+[nesting](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs).
+The daemon never assigns Codex, an existing analyzer or the launcher to its
+job. Descendants launched inside the job include rustup proxies, analyzers,
+proc-macro servers and Cargo workers.
+
+The process main thread waits on the owner and runtime thread independently
+of MCP and LSP. Owner exit stops admission and cancels active waits. Ready
+sessions attempt LSP shutdown and exit. The supervisor allows one second
+in total before terminating the private job, including the daemon. A daemon
+crash closes the job handle even when Rust destructors cannot run.
+
+The Windows fixtures in `tests/support/daemon.rs` use the `e2e-test` feature.
+Only that build accepts `--test-daemon <pid> <creation-filetime>` for the
+sibling mock executable. Closing the fixture owner's stdin signals normal
+exit. Forced exits use only child handles created by the harness. Invalid
+fixture identities never trigger desktop discovery. Keep real Codex exit
+checks separate from these fixtures.
 
 ## Workspace Cargo settings
 

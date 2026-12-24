@@ -2,37 +2,54 @@
 
 use rust_lsp_plugin::mcp_server::{RustAnalyzerMcpServer, ServerResult, WorkspaceSessionConfig};
 
+#[cfg(windows)]
+mod daemon;
+
+fn main() -> ServerResult<()> {
+    #[cfg(windows)]
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|s| s.to_str())
+    {
+        Some("--daemon") => return daemon::launch(),
+        #[cfg(feature = "e2e-test")]
+        Some("--test-daemon") => return daemon::fixture(),
+        _ => {}
+    }
+    standalone()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ServerResult<()> {
+async fn standalone() -> ServerResult<()> {
     let server = RustAnalyzerMcpServer::new();
+    configure(&server)?;
+    server.serve_stdio().await
+}
 
-    let program = resolve_rust_analyzer();
-
+fn configure(server: &RustAnalyzerMcpServer) -> ServerResult<()> {
+    let program = resolve_rust_analyzer()?;
     server
         .state()
         .set_workspace_session_config(WorkspaceSessionConfig::new(program));
-
-    server.serve_stdio().await
+    Ok(())
 }
 
 /// Resolves the rust-analyzer binary.
 ///
 /// In normal use, the server expects `rust-analyzer` to be on PATH. Tests can
 /// override this by setting `__RUST_LSP_PLUGIN_TEST_BIN` to a mock binary path.
-fn resolve_rust_analyzer() -> std::ffi::OsString {
+fn resolve_rust_analyzer() -> ServerResult<std::ffi::OsString> {
     if let Some(test_bin) = std::env::var_os("__RUST_LSP_PLUGIN_TEST_BIN") {
-        return test_bin;
+        return Ok(test_bin);
     }
 
     let binary = format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX);
     if let Some(path) = which(&binary) {
-        path.into_os_string()
+        Ok(path.into_os_string())
     } else {
-        eprintln!(
-            "error: `rust-analyzer` not found in PATH. Install it with:\n\n  \
-             rustup component add rust-analyzer\n"
-        );
-        std::process::exit(1);
+        Err("`rust-analyzer` not found in PATH. Install it with rustup component add rust-analyzer"
+            .into())
     }
 }
 

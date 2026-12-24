@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 
 /// A handle for one connection. Cloning the Arc keeps the same client identity.
 pub struct ServerState {
@@ -27,6 +28,7 @@ struct ClientId(u64);
 
 #[derive(Default)]
 struct Registry {
+    shutdown: Option<CancellationToken>,
     config: Option<Arc<WorkspaceSessionConfig>>,
     roots: HashMap<PathBuf, Arc<AsyncMutex<Entry>>>,
     next_client: u64,
@@ -177,6 +179,7 @@ impl Operation {
 struct Reservation {
     root: PathBuf,
     config: Arc<WorkspaceSessionConfig>,
+    shutdown: Option<CancellationToken>,
     view: Arc<AsyncMutex<Entry>>,
     saved: Arc<AsyncMutex<Entry>>,
 }
@@ -202,12 +205,25 @@ impl Drop for ServerState {
 }
 
 impl ServerState {
+    pub(super) fn with_shutdown(shutdown: CancellationToken) -> Self {
+        Self::attach(Arc::new(Mutex::new(Registry {
+            shutdown: Some(shutdown),
+            ..Registry::default()
+        })))
+    }
+
+    pub(super) fn shutdown(&self) -> Option<CancellationToken> {
+        self.registry().shutdown.clone()
+    }
+
     fn attach(registry: Arc<Mutex<Registry>>) -> Self {
         let client = {
             let mut state = registry.lock().expect("registry poisoned");
             let id = ClientId(state.next_client);
             state.next_client = state.next_client.checked_add(1).expect("client ID exhausted");
-            state.clients.insert(id, Client::default());
+            if !state.stopping() {
+                state.clients.insert(id, Client::default());
+            }
             id
         };
         Self { registry, client }
@@ -291,6 +307,7 @@ impl ServerState {
         Ok(Reservation {
             root,
             config,
+            shutdown: registry.shutdown.clone(),
             view,
             saved,
         })
@@ -509,7 +526,7 @@ impl ServerState {
             }
             // A disconnect or trust change can race a dispatched operation.
             // Never recreate a view or pin it into a different generation.
-            if let Some(client) = self.registry().clients.get_mut(&self.client)
+            if let Ok(client) = self.registry().client(self.client)
                 && let Some(view) = client.views.get_mut(&reservation.root)
                 && view.queue.ptr_eq(&Arc::downgrade(&reservation.view))
             {
@@ -521,7 +538,16 @@ impl ServerState {
 }
 
 impl Registry {
+    fn stopping(&self) -> bool {
+        self.shutdown
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
     fn client(&mut self, id: ClientId) -> Result<&mut Client, ServerError> {
+        if self.stopping() {
+            return Err(ServerError::cancelled("host shutting down"));
+        }
         self.clients
             .get_mut(&id)
             .ok_or_else(|| ServerError::cancelled("client disconnected"))
@@ -555,6 +581,12 @@ impl Registry {
     }
 }
 
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.session.shutdown_if_stopping();
+    }
+}
+
 impl LiveSession {
     fn healthy(&self) -> bool {
         self.session.phase() == WorkspaceSessionPhase::Ready && !self.session.is_disconnected()
@@ -579,7 +611,12 @@ impl LiveSession {
         settings: CargoSettings,
     ) -> Result<Self, ServerError> {
         let Reservation { root, config, .. } = reservation;
-        let mut session = config.spawn_initialized(&launch.program, root, settings.clone())?;
+        let mut session = config.spawn_initialized(
+            &launch.program,
+            root,
+            settings.clone(),
+            reservation.shutdown.clone(),
+        )?;
         ensure_ready(&mut session)?;
         // A slow initialization can span a toolchain switch or a settings edit.
         if !settings.equivalent(&cargo_settings::read(root)?)

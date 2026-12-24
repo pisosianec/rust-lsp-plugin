@@ -18,6 +18,23 @@ fn registry_startup() -> io::Result<bool> {
         .append(true)
         .open("mock-starts")?;
     writeln!(starts, "{}", std::process::id())?;
+    if std::env::var_os("MOCK_DAEMON_TREE").is_some() {
+        use std::process::{Command, Stdio};
+
+        // This worker deliberately outlives its parent and holds no LSP pipes.
+        // It exits on its own even if the process containment test fails.
+        let worker = Command::new(std::env::current_exe()?)
+            .arg("--mock-worker")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        fs::write("mock-worker", worker.id().to_string())?;
+        thread::spawn(move || {
+            let mut worker = worker;
+            let _ = worker.wait();
+        });
+    }
     let deadline = Instant::now() + Duration::from_secs(15);
     while Path::new("mock-hold").exists() {
         if Instant::now() >= deadline {
@@ -29,6 +46,10 @@ fn registry_startup() -> io::Result<bool> {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mock-worker")) {
+        thread::sleep(Duration::from_secs(30));
+        return Ok(());
+    }
     eprintln!("mock-rust-analyzer: ready");
     let fail_shutdown = std::env::var_os("MOCK_SHUTDOWN_FAILURE").is_some();
     let fail_initialized = std::env::var_os("MOCK_INITIALIZED_FAILURE").is_some();
@@ -288,6 +309,12 @@ fn main() -> io::Result<()> {
                 )?;
             }
             (Some("workspace/symbol"), Some(id)) => {
+                if std::env::var_os("MOCK_DAEMON_TREE").is_some()
+                    && Path::new("mock-hold-request").exists()
+                {
+                    fs::write("mock-blocked", "")?;
+                    thread::sleep(Duration::from_secs(15));
+                }
                 let query = message
                     .get("params")
                     .and_then(|params| params.get("query"))
@@ -605,6 +632,9 @@ fn main() -> io::Result<()> {
                 )?;
             }
             (Some("exit"), None) => {
+                if shutdown_requested && std::env::var_os("MOCK_DAEMON_TREE").is_some() {
+                    fs::write("mock-graceful", "")?;
+                }
                 if hang_on_exit {
                     loop {
                         thread::sleep(Duration::from_secs(1));

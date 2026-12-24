@@ -9,6 +9,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(all(windows, feature = "e2e-test"))]
+#[path = "support/daemon.rs"]
+mod daemon;
+
 // ---------------------------------------------------------------------------
 // Interleaved requests route to the session for the requested root.
 // ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Grace period after all progress tokens end before declaring the workspace truly ready.
@@ -369,6 +370,14 @@ pub struct WorkspaceSession {
 }
 
 impl WorkspaceSession {
+    pub(crate) fn bind_shutdown(&mut self, shutdown: Option<CancellationToken>) {
+        self.session.host_shutdown = shutdown;
+    }
+
+    pub(crate) fn shutdown_if_stopping(&mut self) {
+        self.session.shutdown_if_stopping();
+    }
+
     /// A shared analyzer must never receive editor buffers, even briefly.
     pub(crate) fn restrict_to_saved_files(&mut self) {
         debug_assert!(self.open_documents.is_empty());
@@ -1220,7 +1229,7 @@ impl WorkspaceSession {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<SessionEvent>, WorkspaceSessionError> {
-        match self.events.recv_timeout(timeout) {
+        match self.session.receive(&self.events, Some(timeout)) {
             Ok(event) => Ok(Some(event)),
             Err(RecvTimeoutError::Timeout) if self.session.is_terminated() => {
                 Err(SessionError::Disconnected.into())
