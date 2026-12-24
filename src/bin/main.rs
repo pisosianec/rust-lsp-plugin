@@ -1,4 +1,7 @@
 #![allow(missing_docs)]
+// COM launches the same image as the stdio frontend. Prevent console
+// allocation before main while keeping the pipes supplied by the MCP client.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use rust_lsp_plugin::mcp_server::{RustAnalyzerMcpServer, ServerResult, WorkspaceSessionConfig};
 

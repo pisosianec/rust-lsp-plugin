@@ -76,6 +76,14 @@ to bypass discovery and IPC for that launch. Other platforms run standalone.
 The listener stays available with zero clients or zero analyzers until
 owner exit. An open stdio connection does not keep saved workspaces warm.
 
+The Windows executable uses the [Windows subsystem](https://doc.rust-lang.org/reference/runtime.html#the-windows_subsystem-attribute)
+so COM can start the host without opening a console. The MCP client supplies
+[redirected standard handles](https://learn.microsoft.com/en-us/windows/console/getstdhandle)
+for the frontend. Running the executable directly in a terminal no longer
+attaches it to that console. Both daemon and standalone sessions start the
+analyzer or rustup proxy with [`CREATE_NO_WINDOW`](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags).
+The daemon still assigns the suspended child to its job before resuming it.
+
 The daemon defaults to **12 minutes** of inactivity per saved workspace.
 This provisional midpoint of the 10–15 minute range gives short chat gaps
 some margin while bounding retention on longer breaks. Set

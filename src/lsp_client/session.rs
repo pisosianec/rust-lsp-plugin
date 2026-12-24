@@ -186,10 +186,7 @@ impl SessionBuilder {
         }
 
         #[cfg(windows)]
-        let (mut child, job) = match &host_shutdown {
-            Some(stop) => spawn_in_job(command, stop)?,
-            None => (command.spawn().map_err(SessionError::Spawn)?, None),
-        };
+        let (mut child, job) = spawn_windows(command, host_shutdown.as_ref())?;
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(SessionError::Spawn)?;
         let stdin = child
@@ -242,19 +239,29 @@ impl SessionBuilder {
 }
 
 #[cfg(windows)]
-fn spawn_in_job(
+fn spawn_windows(
     mut command: Command,
-    stop: &CancellationToken,
+    stop: Option<&CancellationToken>,
 ) -> Result<(Child, Option<OwnedHandle>), SessionError> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::{ChildExt, CommandExt};
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-    use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, ResumeThread};
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
+
+    // Neither the desktop host nor the standalone frontend has a console
+    // for a console-mode analyzer or rustup proxy to inherit.
+    let Some(stop) = stop else {
+        let child = command
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(SessionError::Spawn)?;
+        return Ok((child, None));
+    };
 
     // Even a rustup proxy must enter the nested job before it can spawn.
     let job = crate::windows_job::kill_on_close().map_err(SessionError::Spawn)?;
     let mut child = command
-        .creation_flags(CREATE_SUSPENDED)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .spawn()
         .map_err(SessionError::Spawn)?;
     // SAFETY: use only the new child's process and primary thread handles.

@@ -11,6 +11,23 @@ const MOCK: &str = env!("CARGO_BIN_EXE_mock_rust_analyzer");
 const SERVER: &str = env!("CARGO_BIN_EXE_rust-lsp-plugin");
 const EXIT_LIMIT_MS: u32 = 3000;
 
+#[test]
+fn windows_server_does_not_request_a_console_at_load_time() {
+    // The COM launcher starts this image before any Rust code can run.
+    // The subsystem field has the same offset in PE32 and PE32+.
+    const PE_OFFSET: usize = 0x3c;
+    const SIGNATURE_AND_COFF_BYTES: usize = 4 + 20;
+    const SUBSYSTEM_OFFSET: usize = 68;
+    const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
+
+    let image = fs::read(SERVER).unwrap();
+    let pe = u32::from_le_bytes(image[PE_OFFSET..PE_OFFSET + 4].try_into().unwrap()) as usize;
+    assert_eq!(&image[pe..pe + 4], b"PE\0\0");
+    let offset = pe + SIGNATURE_AND_COFF_BYTES + SUBSYSTEM_OFFSET;
+    let subsystem = u16::from_le_bytes(image[offset..offset + 2].try_into().unwrap());
+    assert_eq!(subsystem, IMAGE_SUBSYSTEM_WINDOWS_GUI);
+}
+
 struct Disposable(Child);
 
 impl Drop for Disposable {
