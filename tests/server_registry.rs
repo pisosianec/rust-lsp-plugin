@@ -469,6 +469,29 @@ fn workspace_session_returns_structured_errors_for_invalid_roots() -> Result<(),
 }
 
 #[test]
+fn supervised_reuse_answers_pending_configuration_requests() -> Result<(), Box<dyn Error>> {
+    let server = RustAnalyzerMcpServer::with_shutdown(Default::default());
+    let state = server.state();
+    state.set_workspace_session_config(mock_config());
+    let root = create_temp_workspace("pending-configuration");
+    let request = |method: &str| {
+        state.with_workspace_session(&root, "request", |session| {
+            session.request(method, Value::Null)
+        })
+    };
+    let initial = request("state")?;
+    assert!(initial["config_response"][0].is_object());
+    request("server_request")?;
+    let after = request("state")?;
+    assert_eq!(after["pid"], initial["pid"]);
+    assert_eq!(after["config_response"], json!([]));
+    assert_eq!(after["reload_workspace_requests"], 0);
+    drop((state, server));
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[test]
 fn path_errors_do_not_retire_another_clients_saved_session() -> Result<(), Box<dyn Error>> {
     let host = configured_server();
     let root = create_temp_workspace("path-error");

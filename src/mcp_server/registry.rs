@@ -597,6 +597,9 @@ impl ServerState {
                 ));
             }
             ensure_ready(&mut live.session)?;
+            if let Err(error) = live.session.drain_background_events() {
+                return Err(entry.failed(reservation, error.into()));
+            }
             return Ok(changed.then_some(settings));
         }
 

@@ -133,6 +133,13 @@ pending requests 180 s. Overflow, incomplete frames, duplicate outstanding
 IDs and timeouts close the affected connection. An initialized idle chat has
 no request deadline. Supervised LSP response waits have a 60 s timeout.
 
+The daemon discards analyzer stderr and raw LSP notifications. Each
+analyzer can queue 1024 progress events and server requests in total.
+Before reuse the daemon answers queued configuration and progress creation
+requests and discards stale progress. Overflow fails that analyzer's
+transport so the reader cannot block behind its own event queue. The
+standalone LSP client still exposes the full event stream.
+
 Before launching any analyzer the daemon joins a private unnamed Windows
 [job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
 with kill-on-close and no breakaway. Its only job handle is non-inheritable.

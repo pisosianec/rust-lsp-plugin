@@ -1,7 +1,7 @@
 //! Workspace-scoped rust-analyzer session management built on top of the JSON-RPC transport.
 
 use super::rust_analyzer as ra;
-use super::session::{Session, SessionBuilder, SessionError, SessionEvent};
+use super::session::{HOST_EVENT_LIMIT, Session, SessionBuilder, SessionError, SessionEvent};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionContext, CompletionParams, CompletionResponse,
     DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
@@ -1089,15 +1089,17 @@ impl WorkspaceSession {
 
             match self.recv_event_with_timeout(remaining) {
                 Ok(Some(event)) => {
-                    if !self.handle_loading_event(event) {
+                    if self.handle_loading_event(event).is_err() {
                         return false;
                     }
                     if self.loading_state == WorkspaceLoadingState::Ready {
                         // Don't return immediately — rust-analyzer emits sequential
                         // phases that may not overlap. Wait a short grace period for
                         // the next phase to begin before declaring truly ready.
-                        if self.wait_for_next_phase(deadline) {
-                            return true;
+                        match self.wait_for_next_phase(deadline) {
+                            Ok(true) => return true,
+                            Ok(false) => {}
+                            Err(_) => return false,
                         }
                         // A new phase started; continue the main loop.
                     }
@@ -1119,13 +1121,31 @@ impl WorkspaceSession {
         }
     }
 
-    /// Handles a single event during the loading drain loop. Returns `false` on transport error.
-    fn handle_loading_event(&mut self, event: SessionEvent) -> bool {
+    // A ready daemon has no next_event caller. Answer any pending control
+    // requests before reuse, without carrying background progress into a new
+    // explicit reload. Limit work even if the analyzer keeps sending events.
+    pub(crate) fn drain_background_events(&mut self) -> Result<(), SessionError> {
+        if !self.session.supervised() {
+            return Ok(());
+        }
+        for _ in 0..HOST_EVENT_LIMIT {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
+            if matches!(event, SessionEvent::ServerRequest(_)) {
+                self.handle_loading_event(event)?;
+            }
+        }
+        self.registered_progress_tokens.clear();
+        Ok(())
+    }
+
+    fn handle_loading_event(&mut self, event: SessionEvent) -> Result<(), SessionError> {
         match event {
             SessionEvent::ServerRequest(request) if request.method == "workspace/configuration" => {
                 let response =
                     configuration_response(&self.workspace_configuration, Some(&request.params));
-                self.session.respond(request.id, response).is_ok()
+                self.session.respond(request.id, response)
             }
             SessionEvent::ServerRequest(request)
                 if request.method == "window/workDoneProgress/create" =>
@@ -1133,11 +1153,11 @@ impl WorkspaceSession {
                 if let Some(token_key) = progress_token_key(&request.params) {
                     self.registered_progress_tokens.insert(token_key);
                 }
-                self.session.respond(request.id, Value::Null).is_ok()
+                self.session.respond(request.id, Value::Null)
             }
             other => {
                 self.capture_event(other);
-                true
+                Ok(())
             }
         }
     }
@@ -1145,27 +1165,25 @@ impl WorkspaceSession {
     /// Waits briefly after `active_progress` empties to see if a new loading phase begins.
     /// Returns `true` if no new phase started (workspace is truly ready), `false` if a new
     /// phase began and the caller should continue the main wait loop.
-    fn wait_for_next_phase(&mut self, overall_deadline: std::time::Instant) -> bool {
+    fn wait_for_next_phase(
+        &mut self,
+        overall_deadline: std::time::Instant,
+    ) -> Result<bool, WorkspaceSessionError> {
         let grace_deadline = std::time::Instant::now() + LOADING_PHASE_GRACE;
         let deadline = grace_deadline.min(overall_deadline);
 
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                return self.loading_state == WorkspaceLoadingState::Ready;
+                return Ok(self.loading_state == WorkspaceLoadingState::Ready);
             }
 
-            match self.recv_event_with_timeout(remaining) {
-                Ok(Some(event)) => {
-                    if !self.handle_loading_event(event) {
-                        return true; // transport error; report current state as final
-                    }
-                    if self.loading_state != WorkspaceLoadingState::Ready {
-                        return false; // new phase started
-                    }
-                }
-                Ok(None) => return true, // grace period elapsed, truly ready
-                Err(_) => return true,
+            let Some(event) = self.recv_event_with_timeout(remaining)? else {
+                return Ok(true);
+            };
+            self.handle_loading_event(event)?;
+            if self.loading_state != WorkspaceLoadingState::Ready {
+                return Ok(false);
             }
         }
     }
@@ -1175,7 +1193,7 @@ impl WorkspaceSession {
     fn drain_buffered_events(&mut self) -> bool {
         let buffered = std::mem::take(&mut self.buffered_events);
         for event in buffered {
-            if !self.handle_loading_event(event) {
+            if self.handle_loading_event(event).is_err() {
                 return false;
             }
         }
@@ -1287,7 +1305,7 @@ impl WorkspaceSession {
             self.update_loading_state(token, value);
             return;
         }
-        if is_progress_notification(&event) {
+        if self.session.supervised() || is_progress_notification(&event) {
             return;
         }
         self.buffered_events.push_back(event);

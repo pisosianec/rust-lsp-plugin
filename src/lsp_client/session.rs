@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_CANCEL_INTERVAL: Duration = Duration::from_millis(25);
 const HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+pub(super) const HOST_EVENT_LIMIT: usize = 1024;
 
 fn request_id_from_outgoing(id: u64) -> Result<RequestId, SessionError> {
     let id = i32::try_from(id).map_err(|_| SessionError::Protocol("request id overflow".into()))?;
@@ -164,12 +165,17 @@ impl SessionBuilder {
         self,
         host_shutdown: Option<CancellationToken>,
     ) -> Result<Session, SessionError> {
+        let supervised = host_shutdown.is_some();
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(if supervised {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            });
 
         if let Some(current_dir) = self.current_dir {
             command.current_dir(current_dir);
@@ -194,21 +200,27 @@ impl SessionBuilder {
             .stdout
             .take()
             .ok_or(SessionError::MissingPipe("stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or(SessionError::MissingPipe("stderr"))?;
-
         let pending = Arc::new(Mutex::new(HashMap::new()));
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx, stderr_handle) = if supervised {
+            // The daemon has no consumer of raw notifications or stderr.
+            let (tx, rx) = mpsc::sync_channel(HOST_EVENT_LIMIT);
+            (Events::Supervised(tx), rx, None)
+        } else {
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or(SessionError::MissingPipe("stderr"))?;
+            let (tx, rx) = mpsc::channel();
+            let handle = spawn_stderr_thread(stderr, tx.clone());
+            (Events::All(tx), rx, Some(handle))
+        };
         let terminated = Arc::new(AtomicBool::new(false));
         let reader_handle = spawn_stdout_thread(
             stdout,
             Arc::clone(&pending),
-            event_tx.clone(),
+            event_tx,
             Arc::clone(&terminated),
         );
-        let stderr_handle = spawn_stderr_thread(stderr, event_tx);
 
         Ok(Session {
             writer: Mutex::new(BufWriter::new(stdin)),
@@ -219,7 +231,7 @@ impl SessionBuilder {
             next_id: AtomicU64::new(1),
             event_rx: Mutex::new(Some(event_rx)),
             reader_handle: Mutex::new(Some(reader_handle)),
-            stderr_handle: Mutex::new(Some(stderr_handle)),
+            stderr_handle: Mutex::new(stderr_handle),
             terminated,
             request_timeout: self.request_timeout,
             shutdown_timeout: self.shutdown_timeout,
@@ -284,11 +296,15 @@ pub struct Session {
 }
 
 impl Session {
+    pub(super) fn supervised(&self) -> bool {
+        self.host_shutdown.is_some()
+    }
+
     pub(crate) fn is_terminated(&self) -> bool {
         if self.terminated.load(Ordering::SeqCst) || self.stopping() {
             return true;
         }
-        // A descendant can keep both pipes open after the supervised process
+        // A descendant can keep stdio open after the supervised process
         // exits. Check the original child without blocking an eviction sweep.
         #[cfg(windows)]
         if self.host_shutdown.is_some()
@@ -599,10 +615,31 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> io::Result<Optio
     }
 }
 
+enum Events {
+    All(Sender<SessionEvent>),
+    Supervised(mpsc::SyncSender<SessionEvent>),
+}
+
+impl Events {
+    fn send(&self, event: SessionEvent) -> Result<(), SessionError> {
+        match self {
+            Self::All(tx) => tx.send(event).map_err(|_| SessionError::Disconnected),
+            // Never block the only reader that can deliver request responses.
+            // Losing a control event would make the session unreliable.
+            Self::Supervised(tx) => tx.try_send(event).map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    SessionError::Protocol("analyzer event queue full".into())
+                }
+                mpsc::TrySendError::Disconnected(_) => SessionError::Disconnected,
+            }),
+        }
+    }
+}
+
 fn spawn_stdout_thread(
     stdout: ChildStdout,
     pending: PendingMap,
-    event_tx: Sender<SessionEvent>,
+    event_tx: Events,
     terminated: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -681,31 +718,25 @@ fn close_pending(pending: &PendingMap, error: SessionError) {
 fn handle_incoming_message(
     message: Message,
     pending: &PendingMap,
-    event_tx: &Sender<SessionEvent>,
+    event_tx: &Events,
 ) -> Result<(), SessionError> {
     match message {
-        Message::Request(request) => event_tx
-            .send(SessionEvent::ServerRequest(request))
-            .map_err(|_| SessionError::Disconnected),
+        Message::Request(request) => event_tx.send(SessionEvent::ServerRequest(request)),
         Message::Notification(notification) => {
-            let method = notification.method.clone();
-            let params = notification.params.clone();
-            if method == "$/progress" {
-                let params_value = params;
+            if notification.method == "$/progress" {
+                let params_value = &notification.params;
                 let token = params_value.get("token").cloned().ok_or_else(|| {
                     SessionError::Protocol("progress notification missing token".into())
                 })?;
                 let value = params_value.get("value").cloned().ok_or_else(|| {
                     SessionError::Protocol("progress notification missing value".into())
                 })?;
-                event_tx
-                    .send(SessionEvent::Progress { token, value })
-                    .map_err(|_| SessionError::Disconnected)?;
+                event_tx.send(SessionEvent::Progress { token, value })?;
             }
-
-            event_tx
-                .send(SessionEvent::Notification(notification))
-                .map_err(|_| SessionError::Disconnected)
+            if matches!(event_tx, Events::All(_)) {
+                event_tx.send(SessionEvent::Notification(notification))?;
+            }
+            Ok(())
         }
         Message::Response(response) => {
             let id = parse_outgoing_response_id(&response.id)?;
@@ -730,4 +761,29 @@ fn parse_outgoing_response_id(id: &RequestId) -> Result<u64, SessionError> {
         .ok_or_else(|| SessionError::Protocol("response id must be an integer".into()))?;
     u64::try_from(number)
         .map_err(|_| SessionError::Protocol("response id must be non-negative".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervised_events_skip_raw_notifications_and_never_block_responses() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let events = Events::Supervised(tx);
+        let pending = PendingMap::default();
+        let notify = |method: &str, params| {
+            let message = Message::Notification(Notification::new(method.to_owned(), params));
+            handle_incoming_message(message, &pending, &events)
+        };
+        notify("textDocument/publishDiagnostics", Value::Null).unwrap();
+        let progress = json!({"token": 1, "value": {"kind": "begin"}});
+        notify("$/progress", progress.clone()).unwrap();
+        assert!(matches!(
+            notify("$/progress", progress),
+            Err(SessionError::Protocol(_))
+        ));
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Progress { .. })));
+        assert!(rx.try_recv().is_err());
+    }
 }
