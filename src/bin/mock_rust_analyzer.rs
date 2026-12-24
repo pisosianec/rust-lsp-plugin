@@ -34,6 +34,7 @@ fn main() -> io::Result<()> {
     let fail_initialized = std::env::var_os("MOCK_INITIALIZED_FAILURE").is_some();
     let hang_on_exit = std::env::var_os("MOCK_HANG_ON_EXIT").is_some();
     let emit_extra_startup_progress = std::env::var_os("MOCK_EXTRA_STARTUP_PROGRESS").is_some();
+    let inspect_views = std::env::var_os("MOCK_VIEWS").is_some();
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -41,7 +42,7 @@ fn main() -> io::Result<()> {
     let mut writer = stdout.lock();
     let mut cancelled = Vec::new();
     let mut notifications = Vec::new();
-    let mut open_documents = BTreeMap::new();
+    let mut open_documents = BTreeMap::<String, Value>::new();
     let mut closed_documents = Vec::new();
     let mut configuration_changes = Vec::new();
     let mut watched_file_changes = Vec::new();
@@ -172,6 +173,36 @@ fn main() -> io::Result<()> {
                     }),
                 )?;
             }
+            // In the isolation fixture each open buffer supplies a cross-file
+            // location. Encode its version as the line to distinguish two views
+            // of the very same path without returning any document text.
+            (Some("textDocument/references" | "textDocument/rename"), Some(id))
+                if inspect_views =>
+            {
+                let mut references = Vec::new();
+                let mut changes = serde_json::Map::new();
+                for (uri, document) in &open_documents {
+                    let line = &document["version"];
+                    let range = json!({
+                        "start": { "line": line, "character": 0 },
+                        "end": { "line": line, "character": 1 }
+                    });
+                    references.push(json!({ "uri": uri, "range": range }));
+                    changes.insert(
+                        uri.clone(),
+                        json!([{ "range": range, "newText": message["params"]["newName"] }]),
+                    );
+                }
+                let result = if method == Some("textDocument/rename") {
+                    json!({ "changes": changes })
+                } else {
+                    Value::Array(references)
+                };
+                write_message(
+                    &mut writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
             (Some("textDocument/references"), Some(id)) => {
                 let uri = text_document_uri(&message);
                 write_message(
@@ -289,12 +320,17 @@ fn main() -> io::Result<()> {
                     .and_then(|text_document| text_document.get("uri"))
                     .and_then(Value::as_str)
                     .unwrap_or("workspace");
+                let status = if inspect_views {
+                    std::process::id().to_string()
+                } else {
+                    format!("status:{uri}")
+                };
                 write_message(
                     &mut writer,
                     &json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": format!("status:{uri}")
+                        "result": status
                     }),
                 )?;
             }

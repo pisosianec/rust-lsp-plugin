@@ -1,52 +1,184 @@
-//! In-process workspace routing. The registry lock protects only admission and removal.
+//! One saved analyzer per root and a separate document view per connection and root.
 
 use super::identity::{LaunchIdentity, root_key};
 use super::{
-    LOADING_RETRY_TIMEOUT, RELOAD_WORKSPACE, ServerError, WorkspaceSessionConfig, cargo_settings,
-    normalize_workspace_root,
+    CloseDocumentSummary, LOADING_RETRY_TIMEOUT, RELOAD_WORKSPACE, ServerError,
+    WorkspaceSessionConfig, cargo_settings, normalize_workspace_root,
 };
-use crate::lsp_client::workspace::CargoSettings;
+use crate::lsp_client::workspace::{CargoSettings, absolutize_path};
 use crate::lsp_client::{
-    SessionError, WorkspaceLoadingState, WorkspaceSession, WorkspaceSessionError,
+    SessionError, TrackedDocument, WorkspaceLoadingState, WorkspaceSession, WorkspaceSessionError,
     WorkspaceSessionPhase,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task;
 
-/// Sessions belong to one trusted server instance. No process-global state is shared.
-#[derive(Default)]
+/// A handle for one connection. Cloning the Arc keeps the same client identity.
 pub struct ServerState {
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
+    client: ClientId,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ClientId(u64);
 
 #[derive(Default)]
 struct Registry {
     config: Option<Arc<WorkspaceSessionConfig>>,
     roots: HashMap<PathBuf, Arc<AsyncMutex<Entry>>>,
-    last_root: Option<PathBuf>,
+    next_client: u64,
+    clients: HashMap<ClientId, Client>,
 }
 
-// A root has one current launch identity and feature/profile selection per config
-// generation. Serialize changes here so an explicit reload can retain open documents.
+#[derive(Default)]
+struct Client {
+    last_root: Option<PathBuf>,
+    views: HashMap<PathBuf, View>,
+}
+
+// Concurrent requests hold the same queue even before the first didOpen.
+// Only open buffers pin it between requests. A cancelled startup can serve
+// a queued open, but cannot leave an unused analyzer behind.
+#[derive(Default)]
+struct View {
+    queue: Weak<AsyncMutex<Entry>>,
+    pinned: Option<Arc<AsyncMutex<Entry>>>,
+}
+
+impl View {
+    fn reserve(&mut self) -> Arc<AsyncMutex<Entry>> {
+        self.queue.upgrade().unwrap_or_else(|| {
+            let entry = Arc::default();
+            self.queue = Arc::downgrade(&entry);
+            entry
+        })
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     live: Option<LiveSession>,
     startup_error: Option<ServerError>,
+    // Populated only while recovering a private analyzer.
+    pending: HashMap<PathBuf, TrackedDocument>,
+}
+
+impl Entry {
+    fn session(&mut self) -> &mut WorkspaceSession {
+        &mut self.live.as_mut().expect("session ready").session
+    }
+
+    fn has_documents(&self) -> bool {
+        !self.pending.is_empty()
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.session.has_documents())
+    }
+
+    fn retire(&mut self) {
+        if let Some(mut live) = self.live.take() {
+            self.pending = live.session.take_documents();
+        }
+    }
+
+    fn dispatch<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, WorkspaceSessionError>,
+    ) -> Result<T, WorkspaceSessionError> {
+        // A panicking callback must not leave a partially updated analyzer in
+        // the registry. Retain acknowledged documents for a fresh transport.
+        struct Dispatch<'a>(&'a mut Entry);
+        impl Drop for Dispatch<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.retire();
+                }
+            }
+        }
+        let guard = Dispatch(self);
+        f(guard.0)
+    }
+
+    // Closing a buffer must also work during recovery or while Cargo settings
+    // are invalid. Never launch or reload an analyzer just to discard text.
+    fn close(&mut self, path: PathBuf) -> Result<CloseDocumentSummary, WorkspaceSessionError> {
+        let path = absolutize_path(path)?;
+        if let Some(live) = &mut self.live {
+            match live.session.close_document(&path) {
+                Ok(document) => {
+                    return Ok(CloseDocumentSummary {
+                        document_path: document.path,
+                        already_closed: false,
+                    });
+                }
+                Err(WorkspaceSessionError::DocumentNotOpen { .. }) => {}
+                Err(error) if transport_lost(&error) => self.retire(),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(CloseDocumentSummary {
+            already_closed: self.pending.remove(&path).is_none(),
+            document_path: path,
+        })
+    }
+}
+
+fn transport_lost(error: &WorkspaceSessionError) -> bool {
+    match error {
+        WorkspaceSessionError::Session(SessionError::Disconnected) => true,
+        WorkspaceSessionError::Session(SessionError::Io(error)) => matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
 }
 
 struct LiveSession {
+    config: Arc<WorkspaceSessionConfig>,
     launch: LaunchIdentity,
     settings: CargoSettings,
     session: WorkspaceSession,
 }
 
+pub(super) enum Operation {
+    Workspace(&'static str),
+    Open,
+    Close,
+    Document(&'static str, PathBuf),
+}
+
+impl From<&'static str> for Operation {
+    fn from(name: &'static str) -> Self {
+        Self::Workspace(name)
+    }
+}
+
+impl Operation {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Open => "open_document",
+            Self::Close => "close_document",
+            Self::Workspace(name) | Self::Document(name, _) => name,
+        }
+    }
+
+    // Decide after acquiring this client's queue, so a preceding open or close
+    // takes effect even for queries targeting a different file.
+    fn uses_saved(&self, view: &Entry) -> bool {
+        matches!(self, Self::Workspace(_)) && !view.has_documents()
+    }
+}
+
 struct Reservation {
     root: PathBuf,
     config: Arc<WorkspaceSessionConfig>,
-    entry: Arc<AsyncMutex<Entry>>,
+    view: Arc<AsyncMutex<Entry>>,
+    saved: Arc<AsyncMutex<Entry>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -57,25 +189,69 @@ impl std::fmt::Debug for ServerState {
     }
 }
 
+impl Default for ServerState {
+    fn default() -> Self {
+        Self::attach(Arc::default())
+    }
+}
+
+impl Drop for ServerState {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
 impl ServerState {
+    fn attach(registry: Arc<Mutex<Registry>>) -> Self {
+        let client = {
+            let mut state = registry.lock().expect("registry poisoned");
+            let id = ClientId(state.next_client);
+            state.next_client = state.next_client.checked_add(1).expect("client ID exhausted");
+            state.clients.insert(id, Client::default());
+            id
+        };
+        Self { registry, client }
+    }
+
+    pub(super) fn new_client(&self) -> Self {
+        Self::attach(self.registry.clone())
+    }
+
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().expect("registry poisoned")
     }
 
-    /// Changing the launch configuration retires the previous generation, including
-    /// any startups still in flight. Identical settings preserve the registry.
+    /// Stop admission and release private analyzers. Already dispatched work
+    /// owns its queue until completion and cannot reattach a retired view.
+    pub fn disconnect(&self) {
+        let retired = self.registry().clients.remove(&self.client);
+        drop(retired);
+    }
+
+    /// A different access policy invalidates all buffers. Within one policy a
+    /// launch change retires saved sessions and private sessions restart on use.
     pub fn set_workspace_session_config(&self, config: WorkspaceSessionConfig) {
+        let mut retired_views = Vec::new();
         let retired = {
             let mut registry = self.registry();
             if registry.config.as_deref() == Some(&config) {
                 return;
             }
+            let reset = registry
+                .config
+                .as_ref()
+                .is_some_and(|current| current.access_context != config.access_context);
             registry.config = Some(Arc::new(config));
-            registry.last_root = None;
+            for client in registry.clients.values_mut() {
+                client.last_root = None;
+                if reset {
+                    retired_views.push(std::mem::take(&mut client.views));
+                }
+            }
             std::mem::take(&mut registry.roots)
         };
         // Dropping a transport can wait for its child and reader threads.
-        drop(retired);
+        drop((retired, retired_views));
     }
 
     /// Returns the configured session config, if any.
@@ -83,13 +259,15 @@ impl ServerState {
         self.registry().config.as_deref().cloned()
     }
 
-    /// Returns the most recently routed root. Other roots can still be live.
+    /// Returns this client's most recently routed root.
     pub fn active_workspace_root(&self) -> Option<PathBuf> {
-        self.registry().last_root.clone()
+        self.registry().clients.get(&self.client)?.last_root.clone()
     }
 
     fn config(&self) -> Result<Arc<WorkspaceSessionConfig>, ServerError> {
-        self.registry()
+        let mut registry = self.registry();
+        registry.client(self.client)?;
+        registry
             .config
             .clone()
             .ok_or_else(|| ServerError::internal("workspace session config is not set"))
@@ -102,18 +280,19 @@ impl ServerState {
     ) -> Result<Reservation, ServerError> {
         let root = root_key(&normalize_workspace_root(path)?);
         let mut registry = self.registry();
-        if !registry
-            .config
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &config))
-        {
-            return Err(ServerError::not_ready("workspace configuration changed"));
-        }
-        let entry = registry.roots.entry(root.clone()).or_default().clone();
+        registry.check_config(&config)?;
+        let view = registry
+            .client(self.client)?
+            .views
+            .entry(root.clone())
+            .or_default()
+            .reserve();
+        let saved = registry.roots.entry(root.clone()).or_default().clone();
         Ok(Reservation {
             root,
             config,
-            entry,
+            view,
+            saved,
         })
     }
 
@@ -127,37 +306,87 @@ impl ServerState {
     where
         F: FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError>,
     {
+        let request = match operation {
+            "open_document" => Operation::Open,
+            _ => Operation::Workspace(operation),
+        };
         let reservation = self.reserve(root.as_ref(), self.config()?)?;
-        let mut entry = reservation.entry.blocking_lock();
-        self.route(&reservation, &mut entry, operation, || false, f)
-            .map_err(|error| error.with_operation(operation))
+        let mut view = reservation.view.blocking_lock();
+        let mut saved = request
+            .uses_saved(&view)
+            .then(|| reservation.saved.blocking_lock());
+        self.route(
+            &reservation,
+            &mut view,
+            saved.as_deref_mut(),
+            request,
+            || false,
+            |entry| f(entry.session()),
+        )
+        .map_err(|error| error.with_operation(operation))
     }
 
     pub(super) async fn run_async<T, F>(
         self: &Arc<Self>,
         root: PathBuf,
-        operation: &'static str,
+        request: Operation,
         f: F,
     ) -> Result<T, ServerError>
     where
         T: Send + 'static,
         F: FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
+        self.run_queued(root, request, move |entry| f(entry.session()))
+            .await
+    }
+
+    pub(super) async fn close_document(
+        self: &Arc<Self>,
+        root: PathBuf,
+        path: PathBuf,
+    ) -> Result<CloseDocumentSummary, ServerError> {
+        self.run_queued(root, Operation::Close, move |entry| entry.close(path))
+            .await
+    }
+
+    async fn run_queued<T, F>(
+        self: &Arc<Self>,
+        root: PathBuf,
+        request: Operation,
+        f: F,
+    ) -> Result<T, ServerError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError> + Send + 'static,
+    {
         let state = self.clone();
         let config = self.config()?;
+        let operation = request.name();
         let failed =
             || ServerError::internal("workspace operation task failed").with_operation(operation);
         let reservation = task::spawn_blocking(move || state.reserve(&root, config))
             .await
             .map_err(|_| failed())??;
 
-        // Queued callers consume no blocking workers. Dropping this future removes
-        // a waiter, but an admitted launch belongs to the registry until it finishes.
-        let mut entry = reservation.entry.clone().lock_owned().await;
+        // Always take the client queue first. Only saved work needs the shared
+        // queue. Cancelling a waiter drops its guards without occupying a worker.
+        let mut view = reservation.view.clone().lock_owned().await;
+        let mut saved = if request.uses_saved(&view) {
+            Some(reservation.saved.clone().lock_owned().await)
+        } else {
+            None
+        };
         let state = self.clone();
         let (reply, result) = oneshot::channel();
         task::spawn_blocking(move || {
-            let outcome = state.route(&reservation, &mut entry, operation, || reply.is_closed(), f);
+            let outcome = state.route(
+                &reservation,
+                &mut view,
+                saved.as_deref_mut(),
+                request,
+                || reply.is_closed(),
+                f,
+            );
             let _ = reply.send(outcome);
         });
         result
@@ -170,120 +399,158 @@ impl ServerState {
         &self,
         reservation: &Reservation,
         entry: &mut Entry,
+        private: bool,
         reload: bool,
     ) -> Result<Option<CargoSettings>, ServerError> {
         if let Some(error) = &entry.startup_error {
             return Err(error.clone());
         }
-        self.registry().check(reservation)?;
 
-        // Read after admission to this root, never from a snapshot taken before
-        // waiting for an earlier request or reload. Invalid input preserves live state.
+        // Validate after admission. Invalid input leaves the running session intact.
         let root = &reservation.root;
         let settings = cargo_settings::read(root)?;
         let launch = LaunchIdentity::read(root, &reservation.config)?;
         if let Some(live) = &mut entry.live
             && live.healthy()
+            && Arc::ptr_eq(&live.config, &reservation.config)
             && live.launch == launch
         {
             let changed = !live.settings.equivalent(&settings);
-            if !changed || reload || live.session.open_documents()?.next().is_some() {
+            if !changed || reload || live.session.has_documents() {
                 ensure_ready(&mut live.session)?;
                 return Ok(changed.then_some(settings));
             }
         }
 
-        self.registry().check(reservation)?;
-        match LiveSession::start(reservation, launch, settings) {
-            Ok(live) => {
-                entry.live = Some(live);
-                Ok(None)
-            }
+        self.registry().check(self.client, reservation)?;
+        entry.retire();
+        let mut live = match LiveSession::start(reservation, launch, settings) {
+            Ok(live) => live,
             Err(error) => {
-                // Detach only this attempt. Already queued callers observe the
-                // same failure, while a subsequent reservation can start afresh.
-                entry.startup_error = Some(error.clone());
-                self.registry().remove(reservation);
-                Err(error)
+                // Share the failure with waiters on this launch. A private view
+                // with pending buffers must remain recoverable on the next call.
+                if !entry.has_documents() {
+                    entry.startup_error = Some(error.clone());
+                }
+                if !private {
+                    self.registry().remove_saved(reservation);
+                }
+                return Err(error);
             }
+        };
+        if private {
+            self.registry().check(self.client, reservation)?;
+            live.session.restore_documents(&mut entry.pending)?;
+        } else {
+            live.session.restrict_to_saved_files();
         }
+        entry.live = Some(live);
+        Ok(None)
     }
 
     fn route<T>(
         &self,
         reservation: &Reservation,
-        entry: &mut Entry,
-        operation: &'static str,
+        view: &mut Entry,
+        saved: Option<&mut Entry>,
+        request: Operation,
         cancelled: impl Fn() -> bool,
-        f: impl FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError>,
+        f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
     ) -> Result<T, ServerError> {
-        let reload = operation == RELOAD_WORKSPACE;
-        let update = self.prepare(reservation, entry, reload)?;
+        self.registry().check(self.client, reservation)?;
+        if let Operation::Document(_, path) = &request
+            && !view.has_documents()
+        {
+            return Err(ServerError::document_not_available(path));
+        }
+        let private = saved.is_none();
+        let entry = saved.unwrap_or(view);
+        let reload = request.name() == RELOAD_WORKSPACE;
+        let update = if matches!(request, Operation::Close) {
+            None
+        } else {
+            self.prepare(reservation, entry, private, reload)?
+        };
         {
             let mut registry = self.registry();
-            registry.check(reservation)?;
+            let client = registry.check(self.client, reservation)?;
             if cancelled() {
                 return Err(ServerError::cancelled("workspace operation cancelled"));
             }
-            registry.last_root = Some(reservation.root.clone());
+            client.last_root = Some(reservation.root.clone());
         }
 
-        // Take ownership for the callback. A panic or failed configuration transition
-        // cannot publish a half-updated session to the next caller.
-        let mut live = entry.live.take().expect("session ready");
         let changing_on_reload = reload && update.is_some();
         if let Some(settings) = update {
-            live.session.update_cargo_settings(settings.clone())?;
-            live.settings = settings;
-            // A read may win the race with an explicit reload. Keep this client's
-            // buffers and finish the configuration transition before serving it.
+            let live = entry.live.as_mut().expect("session ready");
+            if let Err(error) = live.update(settings, reload) {
+                entry.retire();
+                return Err(error);
+            }
+            // An explicit reload and its settings notification are one operation.
             if !reload {
-                live.session.reload_workspace()?;
-                live.session
-                    .wait_until_loaded(reservation.config.workspace_loading_timeout);
-                ensure_ready(&mut live.session)?;
-                self.registry().check(reservation)?;
+                self.registry().check(self.client, reservation)?;
                 if cancelled() {
-                    entry.live = Some(live);
                     return Err(ServerError::cancelled("workspace operation cancelled"));
                 }
             }
         }
-        let result = f(&mut live.session);
-        let broken = match &result {
-            Err(WorkspaceSessionError::Session(SessionError::Disconnected)) => true,
-            Err(WorkspaceSessionError::Session(SessionError::Io(error))) => matches!(
-                error.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
-            ),
-            _ => false,
-        };
-        if live.healthy() && !broken && (!changing_on_reload || result.is_ok()) {
-            entry.live = Some(live);
+        let result = entry.dispatch(f);
+        if entry.live.as_ref().is_some_and(|live| !live.healthy())
+            || result.as_ref().is_err_and(transport_lost)
+            || (changing_on_reload && result.is_err())
+        {
+            entry.retire();
+        }
+        if private {
+            let open = entry.has_documents();
+            if !open {
+                entry.live = None;
+            }
+            // A disconnect or trust change can race a dispatched operation.
+            // Never recreate a view or pin it into a different generation.
+            if let Some(client) = self.registry().clients.get_mut(&self.client)
+                && let Some(view) = client.views.get_mut(&reservation.root)
+                && view.queue.ptr_eq(&Arc::downgrade(&reservation.view))
+            {
+                view.pinned = open.then(|| reservation.view.clone());
+            }
         }
         result.map_err(ServerError::from)
     }
 }
 
 impl Registry {
-    fn remove(&mut self, reservation: &Reservation) {
-        if self.check(reservation).is_ok() {
-            self.roots.remove(&reservation.root);
-            if self.last_root.as_ref() == Some(&reservation.root) {
-                self.last_root = None;
-            }
-        }
+    fn client(&mut self, id: ClientId) -> Result<&mut Client, ServerError> {
+        self.clients
+            .get_mut(&id)
+            .ok_or_else(|| ServerError::cancelled("client disconnected"))
     }
 
-    fn check(&self, reservation: &Reservation) -> Result<(), ServerError> {
+    fn check_config(&self, config: &Arc<WorkspaceSessionConfig>) -> Result<(), ServerError> {
         if self
-            .roots
-            .get(&reservation.root)
-            .is_some_and(|current| Arc::ptr_eq(current, &reservation.entry))
+            .config
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, config))
         {
             Ok(())
         } else {
             Err(ServerError::not_ready("workspace configuration changed"))
+        }
+    }
+
+    fn check(&mut self, id: ClientId, reservation: &Reservation) -> Result<&mut Client, ServerError> {
+        self.check_config(&reservation.config)?;
+        self.client(id)
+    }
+
+    fn remove_saved(&mut self, reservation: &Reservation) {
+        if self
+            .roots
+            .get(&reservation.root)
+            .is_some_and(|current| Arc::ptr_eq(current, &reservation.saved))
+        {
+            self.roots.remove(&reservation.root);
         }
     }
 }
@@ -291,6 +558,19 @@ impl Registry {
 impl LiveSession {
     fn healthy(&self) -> bool {
         self.session.phase() == WorkspaceSessionPhase::Ready && !self.session.is_disconnected()
+    }
+
+    fn update(&mut self, settings: CargoSettings, reload: bool) -> Result<(), ServerError> {
+        self.session.update_cargo_settings(settings.clone())?;
+        self.settings = settings;
+        // An ordinary query may have arrived before the explicit reload.
+        if !reload {
+            self.session.reload_workspace()?;
+            self.session
+                .wait_until_loaded(self.config.workspace_loading_timeout);
+            ensure_ready(&mut self.session)?;
+        }
+        Ok(())
     }
 
     fn start(
@@ -310,6 +590,7 @@ impl LiveSession {
             ));
         }
         Ok(Self {
+            config: config.clone(),
             launch,
             settings,
             session,

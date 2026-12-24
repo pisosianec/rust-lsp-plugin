@@ -51,6 +51,7 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
         "workspace_symbols",
         "analyzer_status",
         "view_syntax_tree",
+        "rename_symbol",
     ];
     let read_only_tools: Vec<_> = tools
         .iter()

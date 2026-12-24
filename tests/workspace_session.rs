@@ -69,6 +69,10 @@ fn workspace_session_initializes_and_reaches_ready_state() {
         .request("state", json!(null))
         .expect("state request");
     assert_eq!(state["initialized_received"], json!(true));
+    assert_eq!(
+        state["initialize_params"]["capabilities"]["workspace"]["applyEdit"],
+        false
+    );
     assert!(
         state["initialize_params"]["capabilities"]["workspace"]
             .get("didChangeWatchedFiles")

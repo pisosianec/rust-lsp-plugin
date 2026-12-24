@@ -11,12 +11,29 @@ Windows. No test binary override is needed for an installed analyzer.
 
 ## In-process sessions
 
-One stdio server keeps a session per canonical workspace root. Switching
-from A to B and back to A reuses A when its analysis inputs still match.
-Concurrent requests for a root queue behind one startup. Other roots can
-start and run LSP requests independently. Cancelling a waiter skips its
-pending operation. A launch already in progress continues for other callers.
-An LSP operation already dispatched can finish after cancellation.
+One registry shares a saved-file analyzer per canonical workspace root.
+Switching from A to B and back to A reuses A when its analysis inputs still
+match. Concurrent saved queries queue behind one startup. Other roots and
+private analyzers can run independently. Cancelling a waiter skips its pending
+operation. An admitted launch can finish for other callers. An LSP operation
+already dispatched can finish after cancellation.
+
+`RustAnalyzerMcpServer::new()` creates a registry and its first client.
+Use `new_client()` for each additional transport and `serve_connection`
+to bind its lifetime. Copies of `state()` refer to the same connection.
+Client identity is internal and independent of request IDs, MCP client
+metadata and the host's access policy. The stdio executable still serves
+one connection per process. Separate processes have separate registries.
+
+Use `open_document` for in-memory text. The first open starts a private
+analyzer for that connection and root. All tools on that root, including
+cross-file references, workspace symbols and rename previews, use this
+view until its last document closes. Rename returns suggested edits without
+writing files or modifying buffers. Two clients can open the same path at
+version zero and advance independently. Closing a document twice succeeds.
+The last close releases the private analyzer and subsequent queries can
+reuse the saved one. Disconnect releases every private view after any
+dispatched operations finish.
 
 The analyzer starts in the workspace directory so toolchain overrides
 follow the requested root. Compatibility includes the analyzer command,
@@ -29,11 +46,14 @@ can also cause a fresh start. Windows drive and UNC prefixes are normalized
 without folding directory names.
 
 The trusted host owns the launch configuration and access context.
-Changing either retires that server's sessions. Separate server instances
-do not share processes or buffers. Within a server, callers still share
-open documents for a root. Keep clients that require private buffers
-on separate servers. A failed startup releases its entry for a later
-request. A disconnected analyzer is replaced on demand.
+Changes to access policy clear all private buffers. Reopen them explicitly
+in the new context. Within the same access context, a toolchain or host
+configuration change replaces the affected analyzer on demand. After an
+analyzer failure or launch change the next private analyzer receives the open
+documents with their original URIs, language IDs and current versions.
+Failed startup or synchronization keeps those buffers for a later request.
+The failed operation is never replayed automatically. Closing a buffer
+requires neither a working analyzer nor valid Cargo settings.
 
 ## Workspace Cargo settings
 

@@ -22,7 +22,7 @@ use rmcp::model::{
     ServerCapabilities, ServerInfo,
 };
 use rmcp::service::RequestContext;
-use rmcp::transport::stdio;
+use rmcp::transport::{IntoTransport, stdio};
 use rmcp::{ErrorData, Json, RoleServer, ServerHandler, ServiceExt};
 use rmcp_macros::{tool, tool_router};
 use std::collections::BTreeMap;
@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use error::{ServerError, ServerErrorKind};
+use registry::Operation;
 pub use registry::ServerState;
 pub use schema::*;
 
@@ -159,11 +160,20 @@ impl WorkspaceSessionConfig {
     }
 }
 
-/// Minimal `rmcp` server shell that owns MCP runtime state separately from the LSP client code.
-#[derive(Clone, Debug)]
+/// An MCP handler for exactly one connection. Create a new handler per transport.
+#[derive(Debug)]
 pub struct RustAnalyzerMcpServer {
     state: Arc<ServerState>,
     tool_router: ToolRouter<Self>,
+}
+
+// Request tasks can outlive the transport and still own references to the handler.
+struct ConnectionGuard(Arc<ServerState>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.disconnect();
+    }
 }
 
 impl Default for RustAnalyzerMcpServer {
@@ -181,7 +191,15 @@ impl RustAnalyzerMcpServer {
         }
     }
 
-    /// Returns the shared runtime state owned by the server layer.
+    /// Attach another independent connection to the same trusted host registry.
+    pub fn new_client(&self) -> Self {
+        Self {
+            state: Arc::new(self.state.new_client()),
+            tool_router: self.tool_router.clone(),
+        }
+    }
+
+    /// Returns this connection's state. Copies refer to the same client.
     pub fn state(&self) -> Arc<ServerState> {
         Arc::clone(&self.state)
     }
@@ -189,7 +207,7 @@ impl RustAnalyzerMcpServer {
     async fn with_workspace_session_blocking<T, F>(
         &self,
         root: PathBuf,
-        operation: &'static str,
+        operation: impl Into<Operation>,
         f: F,
     ) -> Result<T, ErrorData>
     where
@@ -197,21 +215,24 @@ impl RustAnalyzerMcpServer {
         F: FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
         self.state
-            .run_async(root, operation, f)
+            .run_async(root, operation.into(), f)
             .await
             .map_err(ErrorData::from)
     }
 
     /// Starts serving MCP traffic over stdio and waits until the transport closes.
     pub async fn serve_stdio(self) -> ServerResult<()> {
-        let running_service = self
-            .serve(stdio())
-            .await
-            .map_err(|error| -> Box<dyn Error + Send + Sync> { Box::new(error) })?;
-        running_service
-            .waiting()
-            .await
-            .map_err(|error| -> Box<dyn Error + Send + Sync> { Box::new(error) })?;
+        self.serve_connection(stdio()).await
+    }
+
+    /// Serve a single transport and detach even if the serving future is cancelled.
+    pub async fn serve_connection<T, E, A>(self, transport: T) -> ServerResult<()>
+    where
+        T: IntoTransport<RoleServer, E, A>,
+        E: Error + Send + Sync + 'static,
+    {
+        let _connection = ConnectionGuard(self.state());
+        self.serve(transport).await?.waiting().await?;
         Ok(())
     }
 }
@@ -750,7 +771,7 @@ impl RustAnalyzerMcpServer {
 
     #[tool(
         name = "open_document",
-        description = "Open a document and synchronize its contents with the workspace rust-analyzer session. Only required to analyze unsaved or in-memory content; position-based tools already work on saved files without this call.",
+        description = "Open an in-memory document for this connection. All tools for this workspace see the private buffers until closed. Saved files need no open_document call.",
         annotations(
             title = "Open Document",
             read_only_hint = false,
@@ -769,7 +790,7 @@ impl RustAnalyzerMcpServer {
         let language_id = params.language_id.unwrap_or_else(|| "rust".to_owned());
         let text = params.text;
         let result = self
-            .with_workspace_session_blocking(workspace_root, "open_document", move |session| {
+            .with_workspace_session_blocking(workspace_root, Operation::Open, move |session| {
                 let tracked = session.open_document(&document_path, language_id, 0, text)?;
                 Ok(OpenDocumentSummary {
                     document_path: tracked.path.clone(),
@@ -805,8 +826,9 @@ impl RustAnalyzerMcpServer {
         let document_path = params.document_path;
         let version = params.version;
         let text = params.text;
+        let operation = Operation::Document("change_document", document_path.clone());
         let result = self
-            .with_workspace_session_blocking(workspace_root, "change_document", move |session| {
+            .with_workspace_session_blocking(workspace_root, operation, move |session| {
                 let tracked = session.change_document(&document_path, version, text)?;
                 Ok(ChangeDocumentSummary {
                     document_path: tracked.path.clone(),
@@ -841,8 +863,9 @@ impl RustAnalyzerMcpServer {
         let workspace_root = params.workspace_root;
         let document_path = params.document_path;
         let text = params.text;
+        let operation = Operation::Document("replace_document", document_path.clone());
         let result = self
-            .with_workspace_session_blocking(workspace_root, "replace_document", move |session| {
+            .with_workspace_session_blocking(workspace_root, operation, move |session| {
                 let tracked = session.replace_document(&document_path, text)?;
                 Ok(ChangeDocumentSummary {
                     document_path: tracked.path.clone(),
@@ -877,21 +900,8 @@ impl RustAnalyzerMcpServer {
         let workspace_root = params.workspace_root;
         let document_path = params.document_path;
         let result = self
-            .with_workspace_session_blocking(workspace_root, "close_document", move |session| {
-                match session.close_document(&document_path) {
-                    Ok(tracked) => Ok(CloseDocumentSummary {
-                        document_path: tracked.path,
-                        already_closed: false,
-                    }),
-                    Err(WorkspaceSessionError::DocumentNotOpen { path }) => {
-                        Ok(CloseDocumentSummary {
-                            document_path: path,
-                            already_closed: true,
-                        })
-                    }
-                    Err(error) => Err(error),
-                }
-            })
+            .state
+            .close_document(workspace_root, document_path)
             .await?;
 
         Ok(Json(MutatingToolResult {
@@ -903,12 +913,12 @@ impl RustAnalyzerMcpServer {
 
     #[tool(
         name = "rename_symbol",
-        description = "Rename a symbol across the workspace and return the resulting workspace edits. The edits are reported but not automatically applied to disk.",
+        description = "Preview a symbol rename across this connection's workspace view. Returns edits without applying them to files or buffers.",
         annotations(
-            title = "Rename Symbol",
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
+            title = "Preview Rename",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         )
     )]

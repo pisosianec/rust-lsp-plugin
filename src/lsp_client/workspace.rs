@@ -338,6 +338,7 @@ impl WorkspaceSessionBuilder {
             registered_progress_tokens: HashSet::new(),
             active_progress: HashSet::new(),
             open_documents: HashMap::new(),
+            saved_only: false,
         })
     }
 }
@@ -364,9 +365,60 @@ pub struct WorkspaceSession {
     /// Subset of `registered_progress_tokens` with an active `begin` not yet `end`-ed.
     active_progress: HashSet<String>,
     open_documents: HashMap<PathBuf, TrackedDocument>,
+    saved_only: bool,
 }
 
 impl WorkspaceSession {
+    /// A shared analyzer must never receive editor buffers, even briefly.
+    pub(crate) fn restrict_to_saved_files(&mut self) {
+        debug_assert!(self.open_documents.is_empty());
+        self.saved_only = true;
+    }
+
+    fn check_document_sync(&self) -> Result<(), WorkspaceSessionError> {
+        if self.saved_only {
+            return Err(SessionError::Protocol(
+                "document synchronization requires a private session".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_documents(&self) -> bool {
+        !self.open_documents.is_empty()
+    }
+
+    pub(crate) fn take_documents(&mut self) -> HashMap<PathBuf, TrackedDocument> {
+        std::mem::take(&mut self.open_documents)
+    }
+
+    /// Preserve the original URI, language and version across analyzer restarts.
+    pub(crate) fn restore_documents(
+        &mut self,
+        documents: &mut HashMap<PathBuf, TrackedDocument>,
+    ) -> Result<(), WorkspaceSessionError> {
+        self.ensure_ready("restore_documents")?;
+        self.check_document_sync()?;
+        debug_assert!(self.open_documents.is_empty());
+        for tracked in documents.values() {
+            self.send_open(tracked)?;
+        }
+        // Failed replay discards the new analyzer and leaves the whole snapshot intact.
+        self.open_documents = std::mem::take(documents);
+        Ok(())
+    }
+
+    fn send_open(&self, tracked: &TrackedDocument) -> Result<(), WorkspaceSessionError> {
+        self.session.notify(
+            "textDocument/didOpen",
+            DidOpenTextDocumentParams {
+                text_document: tracked.text_document.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
     /// Returns the current lifecycle phase.
     pub fn phase(&self) -> WorkspaceSessionPhase {
         self.phase
@@ -780,6 +832,9 @@ impl WorkspaceSession {
         P: Serialize,
     {
         self.ensure_ready("notify")?;
+        if method.starts_with("textDocument/did") {
+            self.check_document_sync()?;
+        }
         Ok(self.session.notify(method, params)?)
     }
 
@@ -792,6 +847,7 @@ impl WorkspaceSession {
         text: impl Into<String>,
     ) -> Result<&TrackedDocument, WorkspaceSessionError> {
         self.ensure_ready("open_document")?;
+        self.check_document_sync()?;
 
         let path = absolutize_path(path.as_ref().to_path_buf())?;
         if self.open_documents.contains_key(&path) {
@@ -808,13 +864,7 @@ impl WorkspaceSession {
             ),
         };
 
-        self.session.notify(
-            "textDocument/didOpen",
-            DidOpenTextDocumentParams {
-                text_document: tracked.text_document.clone(),
-            },
-        )?;
-
+        self.send_open(&tracked)?;
         self.open_documents.insert(path.clone(), tracked);
         Ok(self.open_documents.get(&path).expect("document inserted"))
     }
@@ -877,7 +927,13 @@ impl WorkspaceSession {
             .get_mut(&path)
             .ok_or_else(|| WorkspaceSessionError::DocumentNotOpen { path: path.clone() })?;
 
-        let next_version = tracked.version() + 1;
+        let next_version = tracked.version().checked_add(1).ok_or_else(|| {
+            WorkspaceSessionError::NonMonotonicDocumentVersion {
+                path,
+                current_version: tracked.version(),
+                new_version: i32::MAX,
+            }
+        })?;
         let text = text.into();
         self.session.notify(
             "textDocument/didChange",
@@ -1295,7 +1351,7 @@ fn default_client_capabilities() -> ClientCapabilities {
             "workDoneProgress": true,
         },
         "workspace": {
-            "applyEdit": true,
+            "applyEdit": false,
             "configuration": true,
             "workspaceEdit": {
                 "resourceOperations": ["create", "rename", "delete"],
@@ -1399,7 +1455,7 @@ fn lookup_config_section<'a>(root: &'a Value, section: Option<&str>) -> Option<&
     }
 }
 
-fn absolutize_path(path: PathBuf) -> Result<PathBuf, SessionError> {
+pub(crate) fn absolutize_path(path: PathBuf) -> Result<PathBuf, SessionError> {
     let absolute = if path.is_absolute() {
         path
     } else {

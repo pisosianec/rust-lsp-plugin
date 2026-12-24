@@ -453,6 +453,298 @@ fn workspace_session_returns_structured_errors_for_invalid_roots() -> Result<(),
     Ok(())
 }
 
+#[test]
+fn private_recovery_preserves_buffers_only_within_the_same_access_context()
+-> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let client = host.new_client().state();
+    let root = create_temp_workspace("private-recovery");
+    let source = root.join("lib.rs");
+    fs::write(&source, "fn saved() {}")?;
+    let inspect = || {
+        client.with_workspace_session(&root, "request", |session| {
+            session.request("state", Value::Null)
+        })
+    };
+    host.state()
+        .with_workspace_session(&root, "request", |session| {
+            assert!(
+                session
+                    .open_document(&source, "rust", 0, "wrong view")
+                    .is_err()
+            );
+            assert!(session.notify("textDocument/didOpen", Value::Null).is_err());
+            Ok(())
+        })?;
+    client.with_workspace_session(&root, "open_document", |session| {
+        session.open_document(&source, "rust", 0, "fn initial() {}")?;
+        session.change_document(&source, 9, "fn private() {}")?;
+        assert!(session.change_document(&source, 9, "stale").is_err());
+        Ok(())
+    })?;
+    let initial = inspect()?;
+    let documents = &initial["open_documents"];
+    assert_eq!(documents.as_object().unwrap().len(), 1);
+    let buffer = documents.as_object().unwrap().values().next().unwrap();
+    assert_eq!(buffer["version"], 9);
+    assert_eq!(buffer["text"], "fn private() {}");
+    let shared = host
+        .state()
+        .with_workspace_session(&root, "request", |session| {
+            session.request("state", Value::Null)
+        })?;
+    assert_eq!(shared["open_documents"], json!({}));
+    assert_eq!(shared["closed_documents"], json!([]));
+    assert!(
+        shared["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|method| !method.as_str().unwrap().starts_with("textDocument/did"))
+    );
+
+    fs::write(&source, "fn disk_edit() {}")?;
+    assert_eq!(inspect()?["pid"], initial["pid"]);
+    let lost = client.with_workspace_session(&root, "disconnect", |session| {
+        session.request("disconnect", Value::Null)
+    });
+    assert!(lost.is_err());
+    fs::write(root.join("mock-fail"), "")?;
+    assert!(inspect().is_err());
+    fs::remove_file(root.join("mock-fail"))?;
+    assert_eq!(&inspect()?["open_documents"], documents);
+
+    fs::write(
+        root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = 'stable'",
+    )?;
+    assert_eq!(&inspect()?["open_documents"], documents);
+    host.state()
+        .set_workspace_session_config(mock_config().env("RUSTFLAGS", "-Cdebuginfo=0"));
+    assert_eq!(&inspect()?["open_documents"], documents);
+    host.state()
+        .set_workspace_session_config(mock_config().access_context("new"));
+    let reset = inspect()?;
+    assert_eq!(reset["open_documents"], json!({}));
+    assert_eq!(reset["pid"].as_u64(), Some(pid(&host.state(), &root)?));
+    assert_eq!(fs::read_to_string(&source)?, "fn disk_edit() {}");
+    drop((client, host));
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[test]
+fn detached_open_can_finish_without_republishing_private_state() -> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let client = host.new_client().state();
+    let root = create_temp_workspace("detached-open");
+    let source = root.join("lib.rs");
+    fs::write(&source, "")?;
+    let shared = pid(&host.state(), &root)?;
+    thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let (entered, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let connection = &client;
+        let workspace = &root;
+        let open = scope.spawn(move || {
+            connection.with_workspace_session(workspace, "open_document", |session| {
+                session.open_document(source, "rust", 0, "fn pending() {}")?;
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        waiting.recv_timeout(Duration::from_secs(5))?;
+        client.disconnect();
+        assert_eq!(pid(&host.new_client().state(), &root)?, shared);
+        release.send(())?;
+        open.join().unwrap()?;
+        assert_eq!(
+            pid(&client, &root).unwrap_err().kind,
+            ServerErrorKind::Cancelled
+        );
+        assert_eq!(pid(&host.state(), &root)?, shared);
+        Ok(())
+    })?;
+    drop((client, host));
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+// Two rmcp transports in one process, with identical clientInfo and request IDs.
+struct Connection {
+    io: tokio::io::BufReader<tokio::io::DuplexStream>,
+    task: tokio::task::JoinHandle<rust_lsp_plugin::mcp_server::ServerResult<()>>,
+    next_id: u64,
+}
+
+impl Connection {
+    async fn connect(handler: RustAnalyzerMcpServer) -> Self {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut connection = Self {
+            io: tokio::io::BufReader::new(client),
+            task: tokio::spawn(handler.serve_connection(server)),
+            next_id: 1,
+        };
+        connection
+            .send(json!({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" }
+                }
+            }))
+            .await;
+        let response = connection.receive().await;
+        assert!(response["result"]["capabilities"].is_object());
+        connection
+            .send(json!({
+                "jsonrpc": "2.0", "method": "notifications/initialized"
+            }))
+            .await;
+        connection
+    }
+
+    async fn send(&mut self, message: Value) {
+        use tokio::io::AsyncWriteExt;
+        let line = format!("{message}\n");
+        self.io.get_mut().write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn receive(&mut self) -> Value {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), self.io.read_line(&mut line))
+            .await
+            .expect("MCP response timeout")
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+        .await;
+        let response = self.receive().await;
+        assert_eq!(response["id"], id);
+        let result = &response["result"]["structuredContent"];
+        assert!(result.is_object(), "tool {name} failed");
+        result.clone()
+    }
+
+    async fn analyzer(&mut self, root: &Path) -> String {
+        let reply = self
+            .tool("analyzer_status", json!({ "workspace_root": root }))
+            .await;
+        reply["data"]["status"].as_str().unwrap().to_owned()
+    }
+
+    async fn disconnect(self) {
+        drop(self.io);
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("transport did not detach")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error>> {
+    let root = create_temp_workspace("client-views");
+    let source = root.join("lib.rs");
+    let caller = root.join("caller.rs");
+    fs::write(&source, "pub fn saved() {}")?;
+    fs::write(&caller, "fn call() { saved(); }")?;
+    let host = RustAnalyzerMcpServer::new();
+    host.state()
+        .set_workspace_session_config(mock_config().env("MOCK_VIEWS", "1"));
+    let second = host.new_client();
+    let retained = second.state();
+    let mut a = Connection::connect(host.new_client()).await;
+    let mut b = Connection::connect(second).await;
+    let (shared, other) = tokio::join!(a.analyzer(&root), b.analyzer(&root));
+    assert_eq!(shared, other);
+
+    let document = json!({ "workspace_root": root, "document_path": source });
+    let edit = |text: &str| json!({
+        "workspace_root": root, "document_path": source, "text": text
+    });
+    let query = json!({
+        "workspace_root": root, "document_path": caller,
+        "position": { "line": 0, "character": 12 }
+    });
+    a.tool("open_document", edit("fn a() {}")).await;
+    let mut change = edit("fn updated_a() {}");
+    change["version"] = json!(7);
+    a.tool("change_document", change).await;
+    assert_eq!(b.analyzer(&root).await, shared);
+    assert_eq!(b.tool("references", query.clone()).await["data"], json!([]));
+    let closed = b.tool("close_document", document.clone()).await;
+    assert_eq!(closed["data"]["already_closed"], true);
+
+    let opened = b.tool("open_document", edit("fn b() {}")).await;
+    assert_eq!(opened["data"]["version"], 0);
+    let replaced = b.tool("replace_document", edit("fn updated_b() {}")).await;
+    assert_eq!(replaced["data"]["version"], 1);
+    let (first, second) = tokio::join!(a.analyzer(&root), b.analyzer(&root));
+    assert_ne!(first, shared);
+    assert_ne!(second, shared);
+    assert_ne!(first, second);
+
+    fs::write(&source, "pub fn external() {}")?;
+    for (client, version) in [(&mut a, 7), (&mut b, 1)] {
+        let refs = client.tool("references", query.clone()).await;
+        let location = &refs["data"][0];
+        assert_eq!(
+            fs::canonicalize(location["document_path"].as_str().unwrap())?,
+            fs::canonicalize(&source)?
+        );
+        assert_eq!(location["range"]["start"]["line"], version);
+        let mut rename = query.clone();
+        rename["new_name"] = json!("preview");
+        let preview = client.tool("rename_symbol", rename).await;
+        let change = &preview["workspace_edit"]["changes"][0];
+        assert_eq!(change["document_path"], location["document_path"]);
+        assert_eq!(change["edits"][0]["range"]["start"]["line"], version);
+        assert_eq!(change["edits"][0]["new_text"], "preview");
+    }
+    assert_eq!(fs::read_to_string(&source)?, "pub fn external() {}");
+    assert_eq!(fs::read_to_string(&caller)?, "fn call() { saved(); }");
+
+    let another = json!({
+        "workspace_root": root, "document_path": caller, "text": "fn other() {}"
+    });
+    a.tool("open_document", another).await;
+    a.tool("close_document", document.clone()).await;
+    assert_eq!(a.analyzer(&root).await, first);
+    let close = json!({ "workspace_root": root, "document_path": caller });
+    let settings = root.join("rust-analyzer.toml");
+    fs::write(&settings, "cargo.features = [")?;
+    let closed = a.tool("close_document", close).await;
+    assert_eq!(closed["data"]["already_closed"], false);
+    fs::remove_file(settings)?;
+    assert_eq!(a.analyzer(&root).await, shared);
+    assert_eq!(b.analyzer(&root).await, second);
+    b.disconnect().await;
+    assert!(retained.active_workspace_root().is_none());
+    assert_eq!(a.tool("references", query).await["data"], json!([]));
+    assert_eq!(a.analyzer(&root).await, shared);
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?.lines().count(),
+        3
+    );
+    a.disconnect().await;
+    drop((retained, host));
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
 fn configured_server() -> RustAnalyzerMcpServer {
     let server = RustAnalyzerMcpServer::new();
     server.state().set_workspace_session_config(mock_config());

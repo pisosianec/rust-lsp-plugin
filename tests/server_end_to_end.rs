@@ -279,6 +279,7 @@ fn mcp_server_exercises_stateful_tool_flows() -> Result<(), Box<dyn Error>> {
         json!("better_answer"),
     );
     let workspace_edit = &rename_result["structuredContent"]["workspace_edit"];
+    assert_eq!(fs::read_to_string(&file)?, "pub fn answer() -> u32 { 42 }\n");
     assert!(
         workspace_edit["changes"]
             .as_array()
@@ -354,7 +355,6 @@ fn mcp_server_exercises_stateful_tool_flows() -> Result<(), Box<dyn Error>> {
         "change_document",
         "replace_document",
         "close_document",
-        "rename_symbol",
         "reload_workspace",
         "rebuild_proc_macros",
     ];
