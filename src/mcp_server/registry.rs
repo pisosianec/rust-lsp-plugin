@@ -14,7 +14,7 @@ use crate::lsp_client::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task;
@@ -41,9 +41,25 @@ struct Registry {
 #[derive(Default)]
 struct Client {
     last_root: Option<PathBuf>,
-    // Retain the queue across failed opens so a new request cannot bypass
-    // the restart delay. Only open buffers keep a private process alive.
-    views: HashMap<PathBuf, Arc<AsyncMutex<Entry>>>,
+    views: HashMap<PathBuf, View>,
+}
+
+// A cancelled first open can hand off its startup to queued opens. With no
+// waiters, only tracked documents or a failure record need a persistent queue.
+#[derive(Default)]
+struct View {
+    queue: Weak<AsyncMutex<Entry>>,
+    pinned: Option<Arc<AsyncMutex<Entry>>>,
+}
+
+impl View {
+    fn reserve(&mut self) -> Arc<AsyncMutex<Entry>> {
+        self.queue.upgrade().unwrap_or_else(|| {
+            let entry = Arc::default();
+            self.queue = Arc::downgrade(&entry);
+            entry
+        })
+    }
 }
 
 #[derive(Default)]
@@ -68,24 +84,27 @@ struct Failure {
 impl Entry {
     fn failed(&mut self, reservation: &Reservation, error: ServerError) -> ServerError {
         self.retire();
+        self.record_failure(&reservation.config, error.clone());
+        error
+    }
+
+    fn record_failure(&mut self, config: &Arc<WorkspaceSessionConfig>, error: ServerError) {
         let at = Instant::now();
         let delay = self
             .failure
             .as_ref()
             .filter(|last| {
-                Arc::ptr_eq(&last.config, &reservation.config)
-                    && at.duration_since(last.at) < FAILURE_WINDOW
+                Arc::ptr_eq(&last.config, config) && at.duration_since(last.at) < FAILURE_WINDOW
             })
             .map_or(Duration::from_secs(1), |last| {
                 (last.delay * 2).min(MAX_RESTART_DELAY)
             });
         self.failure = Some(Failure {
-            config: reservation.config.clone(),
+            config: config.clone(),
             at,
             delay,
-            error: error.clone(),
+            error,
         });
-        error
     }
 
     fn check_restart(&self, reservation: &Reservation) -> Result<(), ServerError> {
@@ -132,10 +151,14 @@ impl Entry {
                 .is_some_and(|live| live.session.has_documents())
     }
 
+    fn detach(&mut self) -> Option<LiveSession> {
+        let mut live = self.live.take()?;
+        self.pending = live.session.take_documents();
+        Some(live)
+    }
+
     fn retire(&mut self) {
-        if let Some(mut live) = self.live.take() {
-            self.pending = live.session.take_documents();
-        }
+        drop(self.detach());
     }
 
     fn dispatch<T>(
@@ -304,7 +327,7 @@ impl ServerState {
         // threads on the daemon's shared pipe driver.
         if supervised
             && let Some(client) = retired
-            && !client.views.is_empty()
+            && client.views.values().any(|view| view.pinned.is_some())
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn_blocking(move || drop(client));
@@ -322,12 +345,33 @@ impl ServerState {
                 return;
             }
             let now = Instant::now();
-            let idle = |_: &PathBuf, queue: &mut Arc<AsyncMutex<Entry>>| {
-                Arc::get_mut(queue).is_some_and(|mutex| mutex.get_mut().idle(now, limit))
+            let mut keep = |queue: &Arc<AsyncMutex<Entry>>| {
+                // Only reserve() can upgrade a weak queue, under this same
+                // registry lock. Never wait for an entry while holding it.
+                if Arc::strong_count(queue) != 1 {
+                    return true;
+                }
+                let Ok(mut entry) = queue.try_lock() else {
+                    return true;
+                };
+                if entry.live.as_ref().is_some_and(|live| !live.healthy())
+                    && let Some(dead) = entry.detach()
+                {
+                    entry.record_failure(&dead.config, SessionError::Disconnected.into());
+                    retired.push(dead);
+                }
+                if entry.idle(now, limit) {
+                    retired.extend(entry.live.take());
+                    return false;
+                }
+                true
             };
-            retired.extend(registry.roots.extract_if(idle));
+            registry.roots.retain(|_, queue| keep(queue));
             for client in registry.clients.values_mut() {
-                retired.extend(client.views.extract_if(idle));
+                client.views.retain(|_, view| match &view.pinned {
+                    Some(queue) => keep(queue),
+                    None => view.queue.strong_count() != 0,
+                });
             }
         }
         // Never kill a child or wait for stdio threads under the registry lock.
@@ -393,7 +437,7 @@ impl ServerState {
             .views
             .entry(root.clone())
             .or_default()
-            .clone();
+            .reserve();
         let saved = registry.roots.entry(root.clone()).or_default().clone();
         Ok(Reservation {
             arrived,
@@ -584,11 +628,22 @@ impl ServerState {
         }
         let private = saved.is_none();
         let entry = saved.unwrap_or(view);
+        let opening = matches!(request, Operation::Open);
         let result = self.execute(reservation, entry, private, request, cancelled, f);
-        // This also covers a cancelled open after startup and a failed recovery.
-        // A detached queue has no path back into the registry.
-        if private && !entry.has_documents() {
-            entry.live = None;
+        if private {
+            let open = entry.has_documents();
+            if !open && !opening {
+                entry.live = None;
+            }
+            // A failed launch without buffers must still observe backoff.
+            // Never pin into a detached client or a new access context.
+            let pin = open || (entry.failure.is_some() && entry.live.is_none());
+            if let Ok(client) = self.registry().client(self.client)
+                && let Some(view) = client.views.get_mut(&reservation.root)
+                && view.queue.ptr_eq(&Arc::downgrade(&reservation.view))
+            {
+                view.pinned = pin.then(|| reservation.view.clone());
+            }
         }
         entry.last_used = Some(Instant::now());
         result

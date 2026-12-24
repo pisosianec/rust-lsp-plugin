@@ -15,8 +15,10 @@ One registry shares a saved-file analyzer per canonical workspace root.
 Switching from A to B and back to A reuses A when its analysis inputs still
 match. Concurrent saved queries queue behind one startup. Other roots and
 private analyzers can run independently. Cancelling a waiter skips its pending
-operation. An admitted launch can finish for other callers. An LSP operation
-already dispatched can finish after cancellation.
+operation. An admitted launch can finish for other callers. A cancelled
+first open can leave its process to a queued open without applying its own
+text. A dispatched edit can finish after cancellation. Its cancellation
+error marks the outcome as unknown and disables automatic retry advice.
 
 `RustAnalyzerMcpServer::new()` creates a registry and its first client.
 Use `new_client()` for each additional transport and `serve_connection`
@@ -62,7 +64,9 @@ server returns `not_ready` with `retry_after_ms`. An isolated exit detected
 between requests allows one fresh start before dispatch. The delay belongs
 to the saved root or the specific private view and host configuration.
 It never sleeps a worker or schedules a restart. A private recovery sends
-only the last tracked snapshots as opens to a new process.
+only the last tracked snapshots as opens to a new process. A sweep can also
+release a disconnected tree while keeping those snapshots. An edit without
+a matching open buffer returns `document_not_available` with `requires_open`.
 
 ## Windows daemon lifetime
 

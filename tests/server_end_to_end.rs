@@ -132,6 +132,7 @@ fn cancelling_the_first_waiter_keeps_startup_and_skips_its_edit() -> Result<(), 
     let cancelled = read_message(&mut stdout)?.expect("cancellation");
     assert_eq!(cancelled["id"], 2);
     assert_eq!(cancelled["error"]["code"], -32800);
+    assert_eq!(cancelled["error"]["data"]["retriable"], false);
     fs::remove_file(root.join("mock-hold"))?;
     let survivor = read_message(&mut stdout)?.expect("surviving request");
     assert_eq!(survivor["id"], 3);

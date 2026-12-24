@@ -114,9 +114,9 @@ impl ServerError {
     pub fn document_not_available(path: impl AsRef<Path>) -> Self {
         Self::new(
             ServerErrorKind::DocumentNotAvailable,
-            format!("document is not available: {}", path.as_ref().display()),
+            "private buffer unavailable in this connection, use open_document with current text",
         )
-        .with_details(json!({ "document_path": path.as_ref() }))
+        .with_details(json!({ "document_path": path.as_ref(), "requires_open": true }))
     }
 
     /// Convenience constructor for workspace readiness failures.

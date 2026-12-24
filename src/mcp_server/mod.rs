@@ -1048,10 +1048,20 @@ impl ServerHandler for RustAnalyzerMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let cancellation = context.ct.clone();
+        let document_edit = matches!(
+            request.name.as_ref(),
+            "open_document" | "change_document" | "replace_document" | "close_document"
+        );
         let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
+                if document_edit {
+                    // The blocking callback may already have committed the edit.
+                    return Err(ServerError::cancelled(
+                        "document operation cancelled, outcome unknown, do not replay",
+                    ).retriable(false).into());
+                }
                 Err(ServerError::cancelled("tool call cancelled").into())
             }
             result = self.tool_router.call(call) => result,

@@ -156,6 +156,8 @@ fn server_error_maps_session_and_workspace_failures_into_stable_taxonomy() {
         path: PathBuf::from("/workspace/src/lib.rs"),
     });
     assert_eq!(missing_document.kind, ServerErrorKind::DocumentNotAvailable);
+    assert!(missing_document.message.contains("open_document"));
+    assert_eq!(missing_document.details.as_ref().unwrap()["requires_open"], true);
     let error_data = missing_document.to_error_data();
     assert_eq!(error_data.code, ErrorCode::RESOURCE_NOT_FOUND);
     assert_eq!(
