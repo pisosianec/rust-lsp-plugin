@@ -2,13 +2,12 @@
 
 mod cargo_settings;
 mod error;
+mod identity;
+mod registry;
 mod schema;
 
 use crate::lsp_client::workspace::CargoSettings;
-use crate::lsp_client::{
-    WorkspaceLoadingState, WorkspaceSession, WorkspaceSessionBuilder, WorkspaceSessionError,
-    WorkspaceSessionPhase,
-};
+use crate::lsp_client::{WorkspaceSession, WorkspaceSessionBuilder, WorkspaceSessionError};
 use lsp_types::{
     CreateFile, DeleteFile, DocumentChangeOperation, DocumentChanges, GotoDefinitionResponse,
     HoverContents, MarkedString, MarkupKind, OneOf, Position, Range, RenameFile, ResourceOp,
@@ -16,38 +15,56 @@ use lsp_types::{
     WorkspaceSymbol, WorkspaceSymbolResponse,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ProtocolVersion, ServerCapabilities, ServerInfo};
+use rmcp::model::{
+    CallToolRequestParam, CallToolResult, ListToolsResult, PaginatedRequestParam, ProtocolVersion,
+    ServerCapabilities, ServerInfo,
+};
+use rmcp::service::RequestContext;
 use rmcp::transport::stdio;
-use rmcp::{ErrorData, Json, ServerHandler, ServiceExt};
-use rmcp_macros::{tool, tool_handler, tool_router};
+use rmcp::{ErrorData, Json, RoleServer, ServerHandler, ServiceExt};
+use rmcp_macros::{tool, tool_router};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::task;
 
 pub use error::{ServerError, ServerErrorKind};
+pub use registry::ServerState;
 pub use schema::*;
 
 /// Fallible result used by the MCP server runtime.
 pub type ServerResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const DEFAULT_WORKSPACE_READY_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_WORKSPACE_LOADING_TIMEOUT: Duration = Duration::from_secs(60);
 const LOADING_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_WORKSPACE: &str = "reload_workspace";
 
 /// Configuration used to create per-workspace rust-analyzer sessions on demand.
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WorkspaceSessionConfig {
     program: OsString,
     args: Vec<OsString>,
-    envs: Vec<(OsString, OsString)>,
+    envs: BTreeMap<OsString, OsString>,
+    access_context: OsString,
     request_timeout: Option<Duration>,
     ready_timeout: Duration,
     workspace_loading_timeout: Duration,
+}
+
+impl std::fmt::Debug for WorkspaceSessionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceSessionConfig")
+            .field("request_timeout", &self.request_timeout)
+            .field("ready_timeout", &self.ready_timeout)
+            .field("workspace_loading_timeout", &self.workspace_loading_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkspaceSessionConfig {
@@ -56,7 +73,8 @@ impl WorkspaceSessionConfig {
         Self {
             program: program.as_ref().to_os_string(),
             args: Vec::new(),
-            envs: Vec::new(),
+            envs: BTreeMap::new(),
+            access_context: OsString::new(),
             request_timeout: None,
             ready_timeout: DEFAULT_WORKSPACE_READY_TIMEOUT,
             workspace_loading_timeout: DEFAULT_WORKSPACE_LOADING_TIMEOUT,
@@ -83,7 +101,14 @@ impl WorkspaceSessionConfig {
     /// Adds an environment variable for spawned workspace sessions.
     pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
         self.envs
-            .push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
+            .insert(identity::env_key(key.as_ref()), value.as_ref().to_owned());
+        self
+    }
+
+    /// Partition this server's sessions when the trusted host changes access policy.
+    /// Never derive this value from an MCP tool argument.
+    pub fn access_context(mut self, context: impl AsRef<OsStr>) -> Self {
+        self.access_context = context.as_ref().to_owned();
         self
     }
 
@@ -108,11 +133,13 @@ impl WorkspaceSessionConfig {
 
     fn spawn_initialized(
         &self,
+        program: &Path,
         workspace_root: &Path,
         settings: CargoSettings,
     ) -> Result<WorkspaceSession, WorkspaceSessionError> {
-        let mut builder = WorkspaceSessionBuilder::new(&self.program, workspace_root)
+        let mut builder = WorkspaceSessionBuilder::new(program, workspace_root)
             .args(&self.args)
+            .current_dir(workspace_root)
             .ready_timeout(self.ready_timeout)
             .cargo_settings(settings);
 
@@ -125,131 +152,10 @@ impl WorkspaceSessionConfig {
         }
 
         let mut session = builder.spawn()?;
-        session.initialize()?;
+        let timeout = self.request_timeout.unwrap_or(DEFAULT_INITIALIZE_TIMEOUT);
+        session.initialize_with_timeout(Some(timeout))?;
         session.wait_until_loaded(self.workspace_loading_timeout);
         Ok(session)
-    }
-}
-
-/// Shared server-owned runtime state that is intentionally kept outside the LSP client layer.
-///
-/// The server manages at most one rust-analyzer session at a time. When a tool call targets a
-/// different workspace root, the previous session is shut down and replaced.
-#[derive(Default)]
-pub struct ServerState {
-    session_config: RwLock<Option<WorkspaceSessionConfig>>,
-    workspace: Mutex<Option<(PathBuf, WorkspaceSession)>>,
-}
-
-impl std::fmt::Debug for ServerState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let active_root = self.active_workspace_root();
-        f.debug_struct("ServerState")
-            .field("active_workspace_root", &active_root)
-            .finish()
-    }
-}
-
-impl ServerState {
-    /// Sets the session configuration used for on-demand workspace creation.
-    pub fn set_workspace_session_config(&self, config: WorkspaceSessionConfig) {
-        *self
-            .session_config
-            .write()
-            .expect("workspace session config poisoned") = Some(config);
-    }
-
-    /// Returns the configured session config, if any.
-    pub fn workspace_session_config(&self) -> Option<WorkspaceSessionConfig> {
-        self.session_config
-            .read()
-            .expect("workspace session config poisoned")
-            .clone()
-    }
-
-    /// Returns the currently active workspace root, if any.
-    pub fn active_workspace_root(&self) -> Option<PathBuf> {
-        self.workspace
-            .lock()
-            .expect("workspace poisoned")
-            .as_ref()
-            .map(|(root, _)| root.clone())
-    }
-
-    /// Routes work to the workspace session, creating or replacing it on demand.
-    pub fn with_workspace_session<T, F>(
-        &self,
-        root: impl AsRef<Path>,
-        operation: &'static str,
-        f: F,
-    ) -> Result<T, ServerError>
-    where
-        F: FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError>,
-    {
-        let root = normalize_workspace_root(root.as_ref())?;
-        let config = self
-            .workspace_session_config()
-            .ok_or_else(|| ServerError::internal("workspace session config is not set"))?;
-
-        let mut slot = self.workspace.lock().expect("workspace poisoned");
-
-        let must_spawn = match slot.as_ref() {
-            None => true,
-            Some((current_root, session)) => {
-                *current_root != root
-                    || matches!(
-                        session.phase(),
-                        WorkspaceSessionPhase::Failed | WorkspaceSessionPhase::Shutdown
-                    )
-                    || session.is_disconnected()
-            }
-        };
-
-        if must_spawn {
-            let settings = cargo_settings::read(&root)?;
-            // Gracefully shut down the old session before replacing it.
-            if let Some((_, mut old_session)) = slot.take() {
-                let _ = old_session.shutdown();
-            }
-            let session = config
-                .spawn_initialized(&root, settings)
-                .map_err(ServerError::from)?;
-            *slot = Some((root.clone(), session));
-        }
-
-        let (_, session) = slot
-            .as_mut()
-            .expect("workspace session initialized before routing");
-
-        // Give rust-analyzer a short window to catch up — it may have finished loading since the
-        // last check but we haven't drained the progress events yet.
-        if *session.loading_state() != WorkspaceLoadingState::Ready {
-            session.wait_until_loaded(LOADING_RETRY_TIMEOUT);
-        }
-
-        match session.loading_state() {
-            WorkspaceLoadingState::Ready => {}
-            WorkspaceLoadingState::InProgress { message } => {
-                let detail = message
-                    .as_deref()
-                    .unwrap_or("workspace is still being indexed");
-                return Err(ServerError::not_ready(format!(
-                    "rust-analyzer is not ready: {detail}"
-                ))
-                .with_operation(operation));
-            }
-            WorkspaceLoadingState::NotStarted => {
-                return Err(ServerError::not_ready(
-                    "rust-analyzer has not started loading the workspace yet",
-                )
-                .with_operation(operation));
-            }
-        }
-
-        if !must_spawn && operation == RELOAD_WORKSPACE {
-            session.update_cargo_settings(cargo_settings::read(&root)?)?;
-        }
-        f(session).map_err(|error| ServerError::from(error).with_operation(operation))
     }
 }
 
@@ -290,15 +196,9 @@ impl RustAnalyzerMcpServer {
         T: Send + 'static,
         F: FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
-        let state = Arc::clone(&self.state);
-        task::spawn_blocking(move || state.with_workspace_session(root, operation, f))
+        self.state
+            .run_async(root, operation, f)
             .await
-            .map_err(|error| {
-                ErrorData::from(
-                    ServerError::internal(format!("workspace operation task failed: {error}"))
-                        .with_operation(operation),
-                )
-            })?
             .map_err(ErrorData::from)
     }
 
@@ -1115,8 +1015,31 @@ impl RustAnalyzerMcpServer {
     }
 }
 
-#[tool_handler]
 impl ServerHandler for RustAnalyzerMcpServer {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParam,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let cancellation = context.ct.clone();
+        let call = ToolCallContext::new(self, request, context);
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                Err(ServerError::cancelled("tool call cancelled").into())
+            }
+            result = self.tool_router.call(call) => result,
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParam>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
             protocol_version: ProtocolVersion::default(),

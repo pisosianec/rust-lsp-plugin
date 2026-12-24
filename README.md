@@ -9,6 +9,32 @@ independent of the application.
 Install `rust-analyzer` on PATH. The server resolves `rust-analyzer.exe` on
 Windows. No test binary override is needed for an installed analyzer.
 
+## In-process sessions
+
+One stdio server keeps a session per canonical workspace root. Switching
+from A to B and back to A reuses A when its analysis inputs still match.
+Concurrent requests for a root queue behind one startup. Other roots can
+start and run LSP requests independently. Cancelling a waiter skips its
+pending operation. A launch already in progress continues for other callers.
+An LSP operation already dispatched can finish after cancellation.
+
+The analyzer starts in the workspace directory so toolchain overrides
+follow the requested root. Compatibility includes the analyzer command,
+arguments, effective environment (including target and compiler settings),
+toolchain and Cargo configuration, feature set and analysis profile.
+The server compares canonical paths, sizes and modification times for
+executables and Cargo and rustup configuration files. It checks installed
+rustup toolchain binaries conservatively, so upgrading another toolchain
+can also cause a fresh start. Windows drive and UNC prefixes are normalized
+without folding directory names.
+
+The trusted host owns the launch configuration and access context.
+Changing either retires that server's sessions. Separate server instances
+do not share processes or buffers. Within a server, callers still share
+open documents for a root. Keep clients that require private buffers
+on separate servers. A failed startup releases its entry for a later
+request. A disconnected analyzer is replaced on demand.
+
 ## Workspace Cargo settings
 
 The server reads `rust-analyzer.toml` directly under the requested workspace
@@ -40,9 +66,12 @@ automatic Cargo diagnostics for the session. Cargo still prepares build
 scripts and procedural macros, so a `cargo check` for compile-time dependencies
 can appear in the analyzer log. Editor settings are independent.
 
-All three paths use the same validated features and profile. After changing
-or removing either setting or the file, call `reload_workspace`. This updates
-the running session without closing open documents. Check the
+All three paths use the same validated features and profile. Feature order
+and duplicates do not affect compatibility. After changing or removing
+either setting or the file, call `reload_workspace`. This updates the running
+session without closing open documents. If another request arrives first,
+it starts a new session or reloads in place when documents are open.
+Invalid settings leave the previous session intact. Check the
 document's enabled cfgs using `analyzer_status`. With VkZ's settings,
 `workspace_symbols` should find `active_fixture` in Core and `Destination` in
 `WindowsCli/src/music/recording.rs`. The analyzer still uses the active

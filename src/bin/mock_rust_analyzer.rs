@@ -2,9 +2,31 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+// Only registry fixtures opt in, with a temporary workspace as the child cwd.
+fn registry_startup() -> io::Result<bool> {
+    if std::env::var_os("MOCK_REGISTRY").is_none() {
+        return Ok(true);
+    }
+    let mut starts = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("mock-starts")?;
+    writeln!(starts, "{}", std::process::id())?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Path::new("mock-hold").exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "startup gate"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(!Path::new("mock-fail").exists())
+}
 
 fn main() -> io::Result<()> {
     eprintln!("mock-rust-analyzer: ready");
@@ -36,6 +58,9 @@ fn main() -> io::Result<()> {
 
         match (method, id) {
             (Some("initialize"), Some(id)) => {
+                if !registry_startup()? {
+                    break;
+                }
                 initialize_params = message.get("params").cloned();
                 write_message(
                     &mut writer,
@@ -502,6 +527,7 @@ fn main() -> io::Result<()> {
                     }),
                 )?;
             }
+            (Some("disconnect"), Some(_)) => break,
             (Some("state"), Some(id)) => {
                 write_message(
                     &mut writer,
@@ -509,6 +535,7 @@ fn main() -> io::Result<()> {
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
+                            "pid": std::process::id(),
                             "cancelled": cancelled,
                             "closed_documents": closed_documents,
                             "configuration_changes": configuration_changes,

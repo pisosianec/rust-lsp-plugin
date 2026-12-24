@@ -30,13 +30,37 @@ const LOADING_PHASE_GRACE: Duration = Duration::from_secs(1);
 
 pub(crate) const ANALYSIS_PROFILE_ARG: &str = "--profile=analysis";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CargoSettings {
     pub(crate) features: Option<Value>,
     pub(crate) analysis_profile: bool,
 }
 
 impl CargoSettings {
+    // Keep the original list for LSP messages, but compare the selected feature set.
+    pub(crate) fn equivalent(&self, other: &Self) -> bool {
+        fn names(features: &Option<Value>) -> HashSet<&str> {
+            features
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
+        }
+
+        if self.analysis_profile != other.analysis_profile {
+            return false;
+        }
+        if self.features == other.features {
+            return true;
+        }
+        match (&self.features, &other.features) {
+            (Some(Value::String(_)), _) | (_, Some(Value::String(_))) => false,
+            (left, right) => names(left) == names(right),
+        }
+    }
+
     fn apply(&self, cargo: &mut Value) {
         let extra_args = self.analysis_profile.then(|| json!([ANALYSIS_PROFILE_ARG]));
         for (key, value) in [("features", self.features.clone()), ("extraArgs", extra_args)] {
@@ -393,24 +417,44 @@ impl WorkspaceSession {
 
     /// Performs `initialize`, `initialized`, and the immediate startup configuration exchange.
     pub fn initialize(&mut self) -> Result<&WorkspaceReadyState, WorkspaceSessionError> {
+        self.initialize_with_timeout(None)
+    }
+
+    pub(crate) fn initialize_with_timeout(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<&WorkspaceReadyState, WorkspaceSessionError> {
         self.ensure_phase("initialize", WorkspaceSessionPhase::PreInitialize)?;
         self.phase = WorkspaceSessionPhase::Initializing;
 
         let result: Result<(), WorkspaceSessionError> = (|| {
-            let initialize_result: InitializeResult = serde_json::from_value(
-                self.session
-                    .request("initialize", self.initialize_params())?,
-            )
-            .map_err(|source| WorkspaceSessionError::InvalidResponse {
-                method: "initialize",
-                source,
-            })?;
+            let params = self.initialize_params();
+            let response = match timeout {
+                Some(limit) => self.session.request_with_timeout("initialize", params, limit)?,
+                None => self.session.request("initialize", params)?,
+            };
+            let initialize_result: InitializeResult =
+                serde_json::from_value(response).map_err(|source| {
+                    WorkspaceSessionError::InvalidResponse {
+                        method: "initialize",
+                        source,
+                    }
+                })?;
 
             self.session.notify("initialized", InitializedParams {})?;
 
             let mut configuration_requested = false;
+            let started = std::time::Instant::now();
             loop {
-                match self.recv_event_with_timeout(self.ready_timeout)? {
+                // Continuous startup events must not keep a shared launch pending forever.
+                let wait = match timeout {
+                    Some(limit) => self.ready_timeout.min(limit.saturating_sub(started.elapsed())),
+                    None => self.ready_timeout,
+                };
+                if wait.is_zero() && timeout.is_some() {
+                    break;
+                }
+                match self.recv_event_with_timeout(wait)? {
                     Some(SessionEvent::ServerRequest(request))
                         if request.method == "workspace/configuration" =>
                     {

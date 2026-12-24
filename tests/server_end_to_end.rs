@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
-// Workspace switching: tool calls with a different root replace the session
+// Interleaved requests route to the session for the requested root.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -90,6 +90,55 @@ fn mcp_server_switches_workspace_when_root_changes() -> Result<(), Box<dyn Error
     wait_for_exit(&mut child, Duration::from_secs(2))?;
     remove_temp_workspace(&workspace_a);
     remove_temp_workspace(&workspace_b);
+    Ok(())
+}
+
+#[test]
+fn cancelling_the_first_waiter_keeps_startup_and_skips_its_edit() -> Result<(), Box<dyn Error>> {
+    let root = create_temp_workspace("cancel-startup");
+    let file = root.join("lib.rs");
+    fs::write(&file, "")?;
+    fs::write(root.join("mock-hold"), "")?;
+    let mut child = spawn_server(&root)?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    initialize_server(&mut stdin, &mut stdout)?;
+
+    let open = |id: u64| json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "open_document",
+            "arguments": { "workspace_root": root, "document_path": file, "text": "fn f() {}" }
+        }
+    });
+    write_message(&mut stdin, &open(2))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !root.join("mock-starts").exists() {
+        assert!(Instant::now() < deadline, "mock did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    write_message(&mut stdin, &open(3))?;
+    write_message(&mut stdin, &json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 2 }
+    }))?;
+    let cancelled = read_message(&mut stdout)?.expect("cancellation");
+    assert_eq!(cancelled["id"], 2);
+    assert_eq!(cancelled["error"]["code"], -32800);
+    fs::remove_file(root.join("mock-hold"))?;
+    let survivor = read_message(&mut stdout)?.expect("surviving request");
+    assert_eq!(survivor["id"], 3);
+    assert_eq!(survivor["result"]["structuredContent"]["data"]["version"], 0);
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?.lines().count(),
+        1
+    );
+    drop(stdin);
+    wait_for_exit(&mut child, Duration::from_secs(2))?;
+    remove_temp_workspace(&root);
     Ok(())
 }
 
@@ -394,6 +443,7 @@ fn spawn_server(_workspace_root: &Path) -> Result<Child, io::Error> {
     let analyzer = env!("CARGO_BIN_EXE_mock_rust_analyzer");
     Command::new(binary)
         .env("__RUST_LSP_PLUGIN_TEST_BIN", analyzer)
+        .env("MOCK_REGISTRY", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
