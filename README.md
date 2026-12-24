@@ -89,10 +89,10 @@ cancelled unused opens and disconnect release unused private processes
 without waiting for the sweep. No idle timer applies to standalone stdio.
 
 Discovery walks the launch ancestry through wrappers, checking the Windows
-session, process creation order and liveness on open handles. It recognizes
-the packaged `OpenAI.Codex_2p2nqsd0c76g0` application at `app\Codex.exe`
-and follows consecutive desktop helpers to the outer app. A CLI executable
-with the same basename cannot identify the desktop owner. The host retains
+session, process creation order and liveness on open handles. It accepts
+`app\ChatGPT.exe` and `app\Codex.exe` only in the `OpenAI.Codex_2p2nqsd0c76g0`
+package family and follows consecutive desktop helpers to the outer app.
+CLI executables and other package families cannot serve as owners. The host retains
 the verified process handle with query and synchronization rights. A missing
 or ambiguous chain, an unsupported installation or unavailable process
 containment leaves this launch in standalone stdio mode.

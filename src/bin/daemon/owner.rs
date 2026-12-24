@@ -1,7 +1,7 @@
 //! Discover only ancestors of this launch. A PID by itself is never an owner.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ impl Owner {
             let entry = parents.get(&pid)?;
             // Electron helpers share the app image. Follow contiguous desktop
             // ancestors to the main process, never search sibling instances.
-            if found && !entry.codex {
+            if found && !entry.desktop_candidate {
                 return Some(child);
             }
             let parent = Self::open(pid)?;
@@ -125,7 +125,7 @@ impl Owner {
             if parent.session != child.session || !older(parent.identity, child.identity) {
                 return None;
             }
-            if entry.codex && parent.desktop() {
+            if entry.desktop_candidate && parent.desktop() {
                 found = true;
             } else if found {
                 // An ambiguous second Codex launch is not a reliable boundary.
@@ -152,10 +152,12 @@ fn older(parent: Identity, child: Identity) -> bool {
     parent.pid != child.pid && parent.created != 0 && parent.created < child.created
 }
 
+fn desktop_executable(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case("Codex.exe") || name.eq_ignore_ascii_case("ChatGPT.exe")
+}
+
 fn desktop_image(image: &Path) -> bool {
-    image
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("Codex.exe"))
+    image.file_name().is_some_and(desktop_executable)
         && image
             .parent()
             .and_then(Path::file_name)
@@ -164,7 +166,7 @@ fn desktop_image(image: &Path) -> bool {
 
 struct Link {
     parent: u32,
-    codex: bool,
+    desktop_candidate: bool,
 }
 
 fn snapshot() -> Option<HashMap<u32, Link>> {
@@ -188,7 +190,7 @@ fn snapshot() -> Option<HashMap<u32, Link>> {
             entry.th32ProcessID,
             Link {
                 parent: entry.th32ParentProcessID,
-                codex: name.eq_ignore_ascii_case("Codex.exe"),
+                desktop_candidate: desktop_executable(&name),
             },
         );
         next = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
@@ -213,9 +215,17 @@ mod tests {
     }
 
     #[test]
-    fn skips_the_bundled_and_relocated_cli() {
+    fn recognizes_both_desktop_executables_in_the_app_directory() {
+        assert!(desktop_image(Path::new(r"C:\package\app\ChatGPT.exe")));
+        assert!(desktop_image(Path::new(r"C:\package\APP\chatgpt.EXE")));
         assert!(desktop_image(Path::new(r"C:\package\app\Codex.exe")));
+    }
+
+    #[test]
+    fn rejects_cli_paths_and_unrelated_images() {
         assert!(!desktop_image(Path::new(r"C:\package\app\resources\codex.exe")));
         assert!(!desktop_image(Path::new(r"C:\OpenAI\Codex\bin\version\codex.exe")));
+        assert!(!desktop_image(Path::new(r"C:\package\bin\ChatGPT.exe")));
+        assert!(!desktop_image(Path::new(r"C:\package\app\ChatGPTHelper.exe")));
     }
 }
