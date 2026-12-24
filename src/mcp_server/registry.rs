@@ -151,6 +151,14 @@ impl Entry {
                 .is_some_and(|live| live.session.has_documents())
     }
 
+    fn has_document(&self, path: &Path) -> Result<bool, WorkspaceSessionError> {
+        if let Some(live) = &self.live {
+            return Ok(live.session.document(path)?.is_some());
+        }
+        Ok(!self.pending.is_empty()
+            && self.pending.contains_key(&absolutize_path(path.to_owned())?))
+    }
+
     fn detach(&mut self) -> Option<LiveSession> {
         let mut live = self.live.take()?;
         self.pending = live.session.take_documents();
@@ -621,8 +629,10 @@ impl ServerState {
         f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
     ) -> Result<T, ServerError> {
         self.registry().check(self.client, reservation)?;
+        // An open buffer on another path must not trigger recovery or mask
+        // the missing buffer behind a Cargo settings or restart error.
         if let Operation::Document(_, path) = &request
-            && !view.has_documents()
+            && !view.has_document(path)?
         {
             return Err(ServerError::document_not_available(path));
         }

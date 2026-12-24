@@ -288,6 +288,17 @@ fn normalize_workspace_root(root: &Path) -> Result<PathBuf, ServerError> {
     Ok(normalized)
 }
 
+// The daemon's working directory belongs to the first launcher. Never use
+// it to interpret another connection's document path.
+fn checked_document_path(path: PathBuf) -> Result<PathBuf, ServerError> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(ServerError::invalid_input(
+            "document path must be an absolute path without NUL characters",
+        ));
+    }
+    Ok(path)
+}
+
 fn to_lsp_position(position: TextPosition) -> Position {
     Position::new(position.line, position.character)
 }
@@ -626,7 +637,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<ReadOnlyToolResult<Option<HoverSummary>>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let result = self
             .with_workspace_session_blocking(workspace_root, "hover", move |session| {
@@ -657,7 +668,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<ReadOnlyToolResult<Vec<DocumentLocation>>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let result = self
             .with_workspace_session_blocking(workspace_root, "definitions", move |session| {
@@ -688,7 +699,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<ReadOnlyToolResult<Vec<DocumentLocation>>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let result: Option<Vec<lsp_types::Location>> = self
             .with_workspace_session_blocking(workspace_root, "references", move |session| {
@@ -753,7 +764,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<ReadOnlyToolResult<AnalyzerStatusSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = params.document_path.map(checked_document_path).transpose()?;
         let status = self
             .with_workspace_session_blocking(workspace_root, "analyzer_status", move |session| {
                 session.analyzer_status(document_path.as_ref())
@@ -783,7 +794,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<ReadOnlyToolResult<SyntaxTreeSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let tree = self
             .with_workspace_session_blocking(workspace_root, "view_syntax_tree", move |session| {
                 session.view_syntax_tree(&document_path)
@@ -813,7 +824,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<MutatingToolResult<OpenDocumentSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let language_id = params.language_id.unwrap_or_else(|| "rust".to_owned());
         let text = params.text;
         let result = self
@@ -850,7 +861,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<MutatingToolResult<ChangeDocumentSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let version = params.version;
         let text = params.text;
         let operation = Operation::Document("change_document", document_path.clone());
@@ -888,7 +899,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<MutatingToolResult<ChangeDocumentSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let text = params.text;
         let operation = Operation::Document("replace_document", document_path.clone());
         let result = self
@@ -925,7 +936,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<MutatingToolResult<CloseDocumentSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let result = self
             .state
             .close_document(workspace_root, document_path)
@@ -955,7 +966,7 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<MutatingToolResult<RenameSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path;
+        let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let new_name = params.new_name;
         let (summary, edit) = self

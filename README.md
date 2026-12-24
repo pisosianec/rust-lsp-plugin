@@ -234,9 +234,14 @@ No completion is published from a failed or superseded reload.
 
 ## Navigation on Windows
 
-Use absolute paths for the workspace and documents. Locations returned by
-the server can be passed directly to another tool, including drive paths
-and UNC shares. For example, pass a definition's `document_path` and
+Use absolute paths for the workspace and documents. MCP rejects relative
+document paths before starting an analyzer. The daemon's working directory
+can belong to a different launcher. A local path resolution error affects
+only that call and does not retire a shared analyzer. Edits check the exact
+buffer before attempting recovery, even when other documents are open.
+Locations returned by the server can be passed directly to another tool,
+including drive paths and UNC shares. For example, pass a definition's
+`document_path` and
 `range.start` to `references`. Macro expansions can yield multiple targets.
 Use `hover` on the identifier and check a call outside the enclosing macro
 before choosing a declaration.

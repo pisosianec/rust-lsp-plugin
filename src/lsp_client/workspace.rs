@@ -164,6 +164,9 @@ pub enum WorkspaceSessionError {
     /// The event receiver was not available when the workspace session was created.
     #[error("workspace session is missing the event receiver")]
     MissingEventReceiver,
+    /// Local path resolution failed independently of the LSP transport.
+    #[error("cannot resolve file path: {0}")]
+    PathResolution(#[source] std::io::Error),
     /// The requested document is not currently open.
     #[error("document is not open: {path}")]
     DocumentNotOpen {
@@ -1467,11 +1470,13 @@ fn lookup_config_section<'a>(root: &'a Value, section: Option<&str>) -> Option<&
     }
 }
 
-pub(crate) fn absolutize_path(path: PathBuf) -> Result<PathBuf, SessionError> {
+pub(crate) fn absolutize_path(path: PathBuf) -> Result<PathBuf, WorkspaceSessionError> {
     let absolute = if path.is_absolute() {
         path
     } else {
-        std::env::current_dir()?.join(path)
+        std::env::current_dir()
+            .map_err(WorkspaceSessionError::PathResolution)?
+            .join(path)
     };
 
     let components = absolute.components().collect::<Vec<_>>();
@@ -1490,7 +1495,7 @@ pub(crate) fn absolutize_path(path: PathBuf) -> Result<PathBuf, SessionError> {
                 return Ok(normalize_path(canonical));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(SessionError::Io(error)),
+            Err(error) => return Err(WorkspaceSessionError::PathResolution(error)),
         }
     }
 

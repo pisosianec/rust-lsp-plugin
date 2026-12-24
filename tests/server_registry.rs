@@ -469,6 +469,25 @@ fn workspace_session_returns_structured_errors_for_invalid_roots() -> Result<(),
 }
 
 #[test]
+fn path_errors_do_not_retire_another_clients_saved_session() -> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let root = create_temp_workspace("path-error");
+    let initial = pid(&host.state(), &root)?;
+    let client = host.new_client().state();
+    // Exercise local filesystem failure below MCP input validation.
+    let error = client
+        .with_workspace_session(&root, "view_syntax_tree", |session| {
+            session.view_syntax_tree(root.join("bad\0name.rs"))
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ServerErrorKind::InvalidInput);
+    assert_eq!(pid(&host.state(), &root)?, initial);
+    drop((client, host));
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[test]
 fn private_recovery_preserves_buffers_only_within_the_same_access_context()
 -> Result<(), Box<dyn Error>> {
     let host = configured_server();
@@ -641,7 +660,7 @@ impl Connection {
         serde_json::from_str(&line).unwrap()
     }
 
-    async fn tool(&mut self, name: &str, arguments: Value) -> Value {
+    async fn call(&mut self, name: &str, arguments: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({
@@ -651,6 +670,11 @@ impl Connection {
         .await;
         let response = self.receive().await;
         assert_eq!(response["id"], id);
+        response
+    }
+
+    async fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        let response = self.call(name, arguments).await;
         let result = &response["result"]["structuredContent"];
         assert!(result.is_object(), "tool {name} failed");
         result.clone()
@@ -671,6 +695,36 @@ impl Connection {
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn document_validation_precedes_launch_and_recovery() -> Result<(), Box<dyn Error>> {
+    let root = create_temp_workspace("document-input");
+    let mut client = Connection::connect(configured_server()).await;
+    let edit = |path: &Path| json!({
+        "workspace_root": root, "document_path": path, "text": "fn local() {}"
+    });
+    for path in [PathBuf::from("relative.rs"), root.join("bad\0name.rs")] {
+        let response = client.call("open_document", edit(&path)).await;
+        assert_eq!(response["error"]["data"]["kind"], "invalid_input");
+    }
+    assert!(!root.join("mock-starts").exists());
+
+    let open = root.join("open.rs");
+    client.tool("open_document", edit(&open)).await;
+    fs::write(root.join("rust-analyzer.toml"), "cargo.features = [")?;
+    let missing = client
+        .call("replace_document", edit(&root.join("other.rs")))
+        .await;
+    let error = &missing["error"]["data"];
+    assert_eq!(error["kind"], "document_not_available");
+    assert_eq!(error["details"]["requires_open"], true);
+    fs::remove_file(root.join("rust-analyzer.toml"))?;
+    let replaced = client.tool("replace_document", edit(&open)).await;
+    assert_eq!(replaced["data"]["version"], 1);
+    client.disconnect().await;
+    remove_temp_workspace(&root);
+    Ok(())
 }
 
 #[tokio::test]
