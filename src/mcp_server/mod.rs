@@ -1,9 +1,10 @@
 //! MCP server runtime scaffolding built on `rmcp`.
 
+mod cargo_settings;
 mod error;
-mod features;
 mod schema;
 
+use crate::lsp_client::workspace::CargoSettings;
 use crate::lsp_client::{
     WorkspaceLoadingState, WorkspaceSession, WorkspaceSessionBuilder, WorkspaceSessionError,
     WorkspaceSessionPhase,
@@ -108,15 +109,12 @@ impl WorkspaceSessionConfig {
     fn spawn_initialized(
         &self,
         workspace_root: &Path,
-        features: Option<serde_json::Value>,
+        settings: CargoSettings,
     ) -> Result<WorkspaceSession, WorkspaceSessionError> {
         let mut builder = WorkspaceSessionBuilder::new(&self.program, workspace_root)
             .args(&self.args)
-            .ready_timeout(self.ready_timeout);
-
-        if let Some(features) = features {
-            builder = builder.cargo_features(features);
-        }
+            .ready_timeout(self.ready_timeout)
+            .cargo_settings(settings);
 
         if let Some(request_timeout) = self.request_timeout {
             builder = builder.request_timeout(request_timeout);
@@ -208,13 +206,13 @@ impl ServerState {
         };
 
         if must_spawn {
-            let features = features::read(&root)?;
+            let settings = cargo_settings::read(&root)?;
             // Gracefully shut down the old session before replacing it.
             if let Some((_, mut old_session)) = slot.take() {
                 let _ = old_session.shutdown();
             }
             let session = config
-                .spawn_initialized(&root, features)
+                .spawn_initialized(&root, settings)
                 .map_err(ServerError::from)?;
             *slot = Some((root.clone(), session));
         }
@@ -249,7 +247,7 @@ impl ServerState {
         }
 
         if !must_spawn && operation == RELOAD_WORKSPACE {
-            session.update_cargo_features(features::read(&root)?)?;
+            session.update_cargo_settings(cargo_settings::read(&root)?)?;
         }
         f(session).map_err(|error| ServerError::from(error).with_operation(operation))
     }

@@ -10,8 +10,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn assert_analysis_settings(options: &Value) {
     assert_eq!(options["checkOnSave"], false);
+    assert_eq!(options["cargo"]["autoreload"], true);
     assert_eq!(options["cargo"]["buildScripts"]["enable"], true);
     assert_eq!(options["procMacro"]["enable"], true);
+    assert!(options["cargo"].get("extraEnv").is_none());
+    assert!(
+        options["cargo"]["buildScripts"]
+            .get("overrideCommand")
+            .is_none()
+    );
+    assert!(options.get("check").is_none());
+}
+
+fn reloaded_settings(state: &Value, expected_changes: usize) -> &Value {
+    let changes = state["configuration_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), expected_changes);
+    let settings = &changes.last().unwrap()["settings"]["rust-analyzer"];
+    assert_analysis_settings(settings);
+    assert_eq!(settings["files"]["watcher"], "client");
+    assert_eq!(&state["config_response"][0], settings);
+    settings
 }
 
 #[test]
@@ -56,6 +74,7 @@ fn cargo_features_follow_the_root_and_both_lsp_configuration_paths() -> Result<(
         ] {
             assert_analysis_settings(options);
             assert!(options["cargo"].get("features").is_none());
+            assert!(options["cargo"].get("extraArgs").is_none());
         }
     }
     remove_temp_workspace(&root);
@@ -64,7 +83,7 @@ fn cargo_features_follow_the_root_and_both_lsp_configuration_paths() -> Result<(
 }
 
 #[test]
-fn invalid_features_preserve_the_active_session_and_hide_file_contents()
+fn invalid_cargo_settings_preserve_the_active_session_and_hide_file_contents()
 -> Result<(), Box<dyn Error>> {
     let server = configured_server();
     let root = create_temp_workspace("valid");
@@ -78,18 +97,40 @@ fn invalid_features_preserve_the_active_session_and_hide_file_contents()
     };
     fs::write(
         root.join("rust-analyzer.toml"),
-        "[cargo]\nautoreload = true",
+        r#"
+        [cargo]
+        extraArgs = ["--profile=analysis"]
+        extraEnv = { CARGO_BUILD_PROFILE = "release", RUSTFLAGS = "ignored" }
+        buildScripts.overrideCommand = ["ignored"]
+        [check]
+        overrideCommand = ["ignored"]
+        "#,
     )?;
     let original = inspect(&root)?;
-    assert!(
-        original["config_response"][0]["cargo"]
-            .get("features")
-            .is_none()
-    );
-    for bad in ["[", "true", "'invalid'", "['']", "['--flag']", "[1]"] {
+    for options in [
+        &original["initialize_params"]["initializationOptions"],
+        &original["config_response"][0],
+    ] {
+        assert_analysis_settings(options);
+        assert!(options["cargo"].get("features").is_none());
+        assert_eq!(options["cargo"]["extraArgs"], json!(["--profile=analysis"]));
+    }
+    for bad in [
+        "features = [",
+        "features = true",
+        "features = 'invalid'",
+        "features = ['']",
+        "features = ['--flag']",
+        "features = [1]",
+        "extraArgs = '--profile=analysis'",
+        "extraArgs = [1]",
+        "extraArgs = ['--profile=release']",
+        "extraArgs = ['--profile', 'dev']",
+        "extraArgs = ['--profile=analysis', '--config', 'private-input']",
+    ] {
         fs::write(
             invalid.join("rust-analyzer.toml"),
-            format!("cargo.features = {bad} # private-input"),
+            format!("cargo.{bad} # private-input"),
         )?;
         let error = inspect(&invalid).unwrap_err();
         assert_eq!(error.kind, ServerErrorKind::InvalidInput);
@@ -105,8 +146,7 @@ fn invalid_features_preserve_the_active_session_and_hide_file_contents()
 }
 
 #[test]
-fn reload_updates_and_clears_features_without_dropping_open_buffers() -> Result<(), Box<dyn Error>>
-{
+fn reload_updates_cargo_settings_without_dropping_open_buffers() -> Result<(), Box<dyn Error>> {
     let server = configured_server();
     let root = create_temp_workspace("feature-reload");
     let config = root.join("rust-analyzer.toml");
@@ -131,28 +171,42 @@ fn reload_updates_and_clears_features_without_dropping_open_buffers() -> Result<
                 session.request("state", json!(null))
             })
     };
-    fs::write(&config, r#"cargo.features = "all""#)?;
-    let state = reload()?;
-    let settings = &state["configuration_changes"][0]["settings"]["rust-analyzer"];
-    assert_analysis_settings(settings);
+    let features = r#"cargo.features = "all""#;
+    let profile = r#"cargo.extraArgs = ["--profile=analysis"]"#;
+    let both = format!("{features}\n{profile}");
+    fs::write(&config, features)?;
+    let initial = reload()?;
+    let features_only = reloaded_settings(&initial, 1);
+    assert_eq!(features_only["cargo"]["features"], "all");
+    assert!(features_only["cargo"].get("extraArgs").is_none());
+
+    fs::write(&config, &both)?;
+    let configured = reload()?;
+    let settings = reloaded_settings(&configured, 2);
     assert_eq!(settings["cargo"]["features"], "all");
-    assert_eq!(settings["cargo"]["autoreload"], true);
-    assert_eq!(&state["config_response"][0], settings);
+    assert_eq!(settings["cargo"]["extraArgs"], json!(["--profile=analysis"]));
+
+    for bad in [
+        "cargo.features = 1",
+        "cargo.features = []\ncargo.extraArgs = ['--profile=release']",
+    ] {
+        fs::write(&config, bad)?;
+        assert_eq!(reload().unwrap_err().kind, ServerErrorKind::InvalidInput);
+    }
+    fs::write(&config, &both)?;
     let unchanged = reload()?;
-    assert_eq!(
-        unchanged["configuration_changes"].as_array().unwrap().len(),
-        1
-    );
-    assert_eq!(&unchanged["config_response"][0], settings);
-    fs::write(&config, "cargo.features = 1")?;
-    assert_eq!(reload().unwrap_err().kind, ServerErrorKind::InvalidInput);
+    assert_eq!(unchanged["reload_workspace_requests"], 3);
+    assert_eq!(reloaded_settings(&unchanged, 2), settings);
+
+    fs::write(&config, features)?;
+    assert_eq!(reloaded_settings(&reload()?, 3), features_only);
+    fs::write(&config, &both)?;
+    assert_eq!(reloaded_settings(&reload()?, 4), settings);
     fs::remove_file(&config)?;
     let state = reload()?;
-    let settings = &state["configuration_changes"][1]["settings"]["rust-analyzer"];
-    assert_analysis_settings(settings);
-    assert_eq!(settings["cargo"]["autoreload"], true);
+    let settings = reloaded_settings(&state, 5);
     assert!(settings["cargo"].get("features").is_none());
-    assert_eq!(&state["config_response"][0], settings);
+    assert!(settings["cargo"].get("extraArgs").is_none());
     remove_temp_workspace(&root);
     Ok(())
 }

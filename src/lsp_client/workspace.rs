@@ -28,6 +28,27 @@ const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Kept short (1s) since rust-analyzer typically starts the next phase within milliseconds.
 const LOADING_PHASE_GRACE: Duration = Duration::from_secs(1);
 
+pub(crate) const ANALYSIS_PROFILE_ARG: &str = "--profile=analysis";
+
+#[derive(Default)]
+pub(crate) struct CargoSettings {
+    pub(crate) features: Option<Value>,
+    pub(crate) analysis_profile: bool,
+}
+
+impl CargoSettings {
+    fn apply(&self, cargo: &mut Value) {
+        let extra_args = self.analysis_profile.then(|| json!([ANALYSIS_PROFILE_ARG]));
+        for (key, value) in [("features", self.features.clone()), ("extraArgs", extra_args)] {
+            if let Some(value) = value {
+                cargo[key] = value;
+            } else if let Some(options) = cargo.as_object_mut() {
+                options.remove(key);
+            }
+        }
+    }
+}
+
 /// High-level session phase for the LSP initialization lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceSessionPhase {
@@ -248,9 +269,9 @@ impl WorkspaceSessionBuilder {
         self
     }
 
-    pub(crate) fn cargo_features(mut self, features: Value) -> Self {
-        self.initialization_options["cargo"]["features"] = features.clone();
-        self.workspace_configuration["rust-analyzer"]["cargo"]["features"] = features;
+    pub(crate) fn cargo_settings(mut self, settings: CargoSettings) -> Self {
+        settings.apply(&mut self.initialization_options["cargo"]);
+        settings.apply(&mut self.workspace_configuration["rust-analyzer"]["cargo"]);
         self
     }
 
@@ -885,19 +906,14 @@ impl WorkspaceSession {
     }
 
     /// Update future configuration replies without losing open editor buffers.
-    pub(crate) fn update_cargo_features(
+    pub(crate) fn update_cargo_settings(
         &mut self,
-        features: Option<Value>,
+        settings: CargoSettings,
     ) -> Result<(), WorkspaceSessionError> {
         let mut next = self.workspace_configuration.clone();
-        let cargo = &mut next["rust-analyzer"]["cargo"];
-        if cargo.get("features") == features.as_ref() {
+        settings.apply(&mut next["rust-analyzer"]["cargo"]);
+        if next == self.workspace_configuration {
             return Ok(());
-        }
-        if let Some(features) = features {
-            cargo["features"] = features;
-        } else if let Some(options) = cargo.as_object_mut() {
-            options.remove("features");
         }
         self.change_configuration(&next)?;
         self.workspace_configuration = next;

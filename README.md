@@ -9,21 +9,30 @@ independent of the application.
 Install `rust-analyzer` on PATH. The server resolves `rust-analyzer.exe` on
 Windows. No test binary override is needed for an installed analyzer.
 
-## Workspace features
+## Workspace Cargo settings
 
-The server reads `cargo.features` from `rust-analyzer.toml` directly under the
-requested workspace root. For VkZ, use the directory containing the root
-`Cargo.toml` and the following `rust-analyzer.toml`.
+The server reads `rust-analyzer.toml` directly under the requested workspace
+root. For VkZ, open the directory containing the root `Cargo.toml` and this
+`rust-analyzer.toml`.
 
 ```toml
 [cargo]
 features = "all"
+extraArgs = ["--profile=analysis"]
 ```
 
 Use an array such as `["test-support"]` to select individual features or
-`[]` for no additional features. Without a file or key the client leaves
-the setting unset. It never forwards other TOML keys. Invalid input stops
-the operation before switching roots or updating the running analyzer.
+`[]` for no additional features. The profile is independent of the features.
+Opt in only if the workspace manifest defines `[profile.analysis]`. Cargo
+1.100.1 needs the explicit profile flag. The [Cargo changelog](https://doc.rust-lang.org/cargo/CHANGELOG.html#cargo-1101-2026-12-24)
+lists support for `build.profile` in 1.101.
+
+The MCP client recognizes only the exact single argument above. It ignores
+unrelated argument lists and rejects other `--profile` values, mixed profile
+arguments and malformed lists. It never forwards workspace environment
+variables, commands or other TOML settings. Missing files or keys leave the
+corresponding Cargo defaults in effect. Invalid input stops the operation
+before switching roots or updating the running analyzer.
 
 MCP sessions set `checkOnSave = false` during LSP initialization, in
 `workspace/configuration` replies and across workspace reloads. This disables
@@ -31,8 +40,9 @@ automatic Cargo diagnostics for the session. Cargo still prepares build
 scripts and procedural macros, so a `cargo check` for compile-time dependencies
 can appear in the analyzer log. Editor settings are independent.
 
-All three paths preserve the workspace's Cargo feature selection.
-After changing or removing the file, call `reload_workspace`. Check the
+All three paths use the same validated features and profile. After changing
+or removing either setting or the file, call `reload_workspace`. This updates
+the running session without closing open documents. Check the
 document's enabled cfgs using `analyzer_status`. With VkZ's settings,
 `workspace_symbols` should find `active_fixture` in Core and `Destination` in
 `WindowsCli/src/music/recording.rs`. The analyzer still uses the active
