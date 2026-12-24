@@ -15,9 +15,15 @@ pub(super) struct Job(OwnedHandle);
 
 const MAX_JOB_MEMBERS: usize = 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParentJob {
+    Compatible,
+    ClientOnly,
+}
+
 impl Job {
     pub fn enter(owner_pid: u32) -> Option<Self> {
-        if !compatible_parent_job(owner_pid) {
+        if parent_job(owner_pid)? != ParentJob::Compatible {
             return None;
         }
         let job = windows_job::kill_on_close().ok()?;
@@ -38,13 +44,13 @@ impl Job {
     }
 }
 
-fn compatible_parent_job(owner_pid: u32) -> bool {
+pub(super) fn parent_job(owner_pid: u32) -> Option<ParentJob> {
     let mut nested = 0;
     if unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut nested) } == 0 {
-        return false;
+        return None;
     }
     if nested == 0 {
-        return true;
+        return Some(ParentJob::Compatible);
     }
 
     // A client-only outer job could destroy the daemon on chat disconnect.
@@ -72,10 +78,37 @@ fn compatible_parent_job(owner_pid: u32) -> bool {
             null_mut(),
         )
     };
-    ok != 0
-        && list.count == list.assigned
-        && list
-            .pids
-            .get(..list.count as usize)
-            .is_some_and(|pids| pids.contains(&(owner_pid as usize)))
+    if ok == 0 || list.count != list.assigned {
+        return None;
+    }
+    classify_members(owner_pid, list.pids.get(..list.count as usize)?)
+}
+
+fn classify_members(owner_pid: u32, pids: &[usize]) -> Option<ParentJob> {
+    if !pids.contains(&(std::process::id() as usize)) {
+        return None;
+    }
+    Some(if pids.contains(&(owner_pid as usize)) {
+        ParentJob::Compatible
+    } else {
+        ParentJob::ClientOnly
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_client_only_job_from_unreliable_membership() {
+        let me = std::process::id() as usize;
+        let owner = std::process::id() + 1;
+        assert_eq!(classify_members(owner, &[me]), Some(ParentJob::ClientOnly));
+        assert_eq!(
+            classify_members(owner, &[me, owner as usize]),
+            Some(ParentJob::Compatible)
+        );
+        assert_eq!(classify_members(owner, &[]), None);
+        assert_eq!(classify_members(owner, &[owner as usize]), None);
+    }
 }

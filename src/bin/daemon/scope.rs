@@ -4,10 +4,10 @@ use super::{Mode, access::Access, owner::Owner};
 use crate::resolve_rust_analyzer;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 
@@ -27,13 +27,25 @@ pub(super) struct Scope {
 
 impl Scope {
     pub fn new(owner: Arc<Owner>, mode: Mode) -> Option<Self> {
+        let program = std::path::absolute(resolve_rust_analyzer().ok()?).ok()?;
+        let environment = std::env::vars_os()
+            .map(|(name, value)| (name.to_ascii_uppercase(), value))
+            .collect();
+        Self::with_environment(owner, mode, program, &environment)
+    }
+
+    pub(super) fn with_environment(
+        owner: Arc<Owner>,
+        mode: Mode,
+        program: PathBuf,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> Option<Self> {
         let current = Owner::open(std::process::id())?;
         let image = current.image()?;
         let access = Access::read(&current)?;
         if !access.same_login(&Access::read(&owner)?) || !owner.alive() {
             return None;
         }
-        let program = std::path::absolute(resolve_rust_analyzer().ok()?).ok()?;
         let mut scope = Sha256::new();
         scope.update(access.digest);
         scope.update(owner.identity.pid.to_le_bytes());
@@ -46,12 +58,9 @@ impl Scope {
         let mut launch = Sha256::new();
         launch.update(key.as_bytes());
         hash_field(&mut launch, program.as_os_str());
-        let environment: BTreeMap<_, _> = std::env::vars_os()
-            .map(|(name, value)| (name.to_ascii_uppercase(), value))
-            .collect();
         for (name, value) in environment {
-            hash_field(&mut launch, &name);
-            hash_field(&mut launch, &value);
+            hash_field(&mut launch, name);
+            hash_field(&mut launch, value);
         }
         let mut hello = [0; HELLO_LEN];
         hello[..8].copy_from_slice(PROTOCOL);
@@ -76,8 +85,8 @@ impl Scope {
     pub fn server(&self, pipe: &impl AsRawHandle) -> Option<Owner> {
         let mut pid = 0;
         let ok = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) };
-        // The launcher may be long gone. The matching executable binds only
-        // after its own discovery and containment, then checks our exact hello.
+        // A desktop host can be activated independently of the launcher.
+        // The normal MCP handshake still requires containment and exact hello.
         self.peer(ok, pid)
     }
 
@@ -98,18 +107,27 @@ impl Scope {
     }
 
     fn peer(&self, ok: i32, pid: u32) -> Option<Owner> {
-        if ok == 0 || pid == std::process::id() {
-            return None;
-        }
-        let peer = Owner::open(pid)?;
+        let peer = verified_peer(ok, pid, &self.image, &self.access)?;
         (peer.session == self.owner.session
             && peer.identity.created >= self.owner.identity.created
-            && peer.image()? == self.image
-            && Access::read(&peer)? == self.access
-            && peer.alive()
             && self.owner.alive())
             .then_some(peer)
     }
+}
+
+pub(super) fn activation_client(pipe: &impl AsRawHandle, access: &Access) -> Option<Owner> {
+    let mut pid = 0;
+    // SAFETY: the pipe and PID output remain valid for the call.
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) };
+    verified_peer(ok, pid, &std::env::current_exe().ok()?, access)
+}
+
+fn verified_peer(ok: i32, pid: u32, image: &Path, access: &Access) -> Option<Owner> {
+    if ok == 0 || pid == std::process::id() {
+        return None;
+    }
+    let peer = Owner::open(pid)?;
+    (peer.image()? == image && Access::read(&peer)? == *access && peer.alive()).then_some(peer)
 }
 
 fn hash_field(hash: &mut Sha256, field: &OsStr) {

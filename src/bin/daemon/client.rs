@@ -1,6 +1,6 @@
 //! Connect before touching stdio. No retries once a transport is selected.
 
-use super::{HANDSHAKE_LIMIT, Mode, Scope, scope::READY, transport};
+use super::{HANDSHAKE_LIMIT, Mode, Scope, activation, job, scope::READY, transport};
 use rust_lsp_plugin::mcp_server::ServerResult;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
-const START_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const START_LIMIT: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
 pub(super) fn run(scope: Scope, start: bool) -> Option<ServerResult<()>> {
@@ -40,6 +40,9 @@ async fn connect(scope: &Scope, start: bool) -> Option<NamedPipeClient> {
     let name = scope.pipe_name();
     let mut election = None;
     let mut child: Option<OwnedHandle> = None;
+    // Keep the activation channel alive until the normal authenticated pipe
+    // is ready. A completed overlapped write need not have reached the host.
+    let mut activation_channel = None;
     let mut options = ClientOptions::new();
     options.security_qos_flags(SECURITY_IDENTIFICATION);
     while scope.owner.alive() {
@@ -57,12 +60,24 @@ async fn connect(scope: &Scope, start: bool) -> Option<NamedPipeClient> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(process) = &child {
                     if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+                        if activation_channel.is_some() {
+                            eprintln!(
+                                "Rust MCP desktop host exited before binding. Check the owner, job and launch environment."
+                            );
+                        }
                         return None;
                     }
                 } else if election.is_some() {
                     // Rechecked after winning. The daemon also requires the
                     // first pipe instance, even if a launcher dies mid-start.
-                    child = Some(spawn(scope)?);
+                    match job::parent_job(scope.owner.identity.pid)? {
+                        job::ParentJob::Compatible => child = Some(spawn(scope)?),
+                        job::ParentJob::ClientOnly => {
+                            let (host, channel) = activation::start(scope).await?;
+                            child = Some(host);
+                            activation_channel = Some(channel);
+                        }
+                    }
                 } else if start && let Some(guard) = elect(scope)? {
                     election = Some(guard);
                     continue;

@@ -98,10 +98,14 @@ or ambiguous chain, an unsupported installation or unavailable process
 containment leaves this launch in standalone stdio mode.
 
 A short-lived local mutex coordinates startup. The launcher rechecks the
-pipe after winning and starts the same executable with internal `--pipe-host`,
+pipe after winning. With no job or a job containing the owner, it starts
+the same executable with internal `--pipe-host`,
 [no inherited handles](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
 and [no console window](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags).
 The host discovers the desktop owner independently while the launcher waits.
+For a client-only job, [per-user activation](#per-user-activation) can
+start a separate host. An unreadable job list disables startup.
+Both paths keep the original containment check in the host.
 It requires the first pipe instance, keeps a listener open between connections
 and rejects remote clients. The mutex and pipe have protected
 [access lists](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
@@ -164,6 +168,59 @@ of MCP and LSP. Owner exit stops admission and cancels active waits. Ready
 sessions attempt LSP shutdown and exit. The supervisor allows one second
 in total before terminating the private job, including the daemon. A daemon
 crash closes the job handle even when Rust destructors cannot run.
+
+### Per-user activation
+
+Some Codex desktop versions give each MCP client a separate job that ends
+with that client. Its children cannot survive a chat disconnect. If the
+owner is outside that job, the elected frontend requests a single-use
+[local COM server](https://learn.microsoft.com/en-us/windows/win32/com/localserver32)
+from Windows. Registration is optional. It adds no service, startup task,
+shortcut or continuously running broker. Codex still opens normally.
+
+For an installed x64 release, use the absolute executable path configured
+as `mcp_servers.rust-lsp-plugin.command` and the absolute path of the user's
+Codex TOML file. Run the following from the plugin checkout in 64-bit
+PowerShell as that user, with both variables set to those paths.
+
+```powershell
+.\Register-DesktopHost.ps1 -Executable $installedExe -Config $codexConfig
+```
+
+Use `-WhatIf` to preview. The script writes only the dedicated
+`HKCU\Software\Classes\CLSID\{0188db67-f4a1-40b1-a505-889da6ac5c4e}\LocalServer32`
+registration. Add `-Unregister` with the same paths to remove it. Unregister
+the previous version before changing paths. Conflicting keys are refused.
+The script never edits the MCP command or launches a process. A running
+standalone connection keeps its mode until a fresh MCP launch.
+
+Windows starts the same executable with `--pipe-host --codex-config` and
+the configured file path, appending `-Embedding`. The single-use
+[class object](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cogetclassobject)
+returns the host PID through a standard stream. The PID only locates a
+one-use local pipe. Each side verifies the live peer image and access
+context. The host resolves the packaged desktop through the verified
+frontend's ancestry and pins its handle. The host itself can appear under
+the Windows COM launcher in a process tree.
+
+The frontend sends the existing handshake and up to 64 KiB of JSON
+environment variable names. The host reconstructs their values from its
+own environment and the server's explicit `env` table in the registered
+configuration (up to 4 MiB). It requires an enabled server, the same
+executable, an absolute analyzer path and the exact launch digest before
+applying the environment to itself. Values never travel over the pipe.
+Session-specific values unavailable to COM, different tokens, missing
+registration or incompatible containment cause standalone fallback.
+The activation pipe carries no MCP requests. The regular listener starts
+only after job assignment and repeats the normal peer and launch checks.
+
+For a real desktop verification, check the host image, its command line
+and the analyzer parent chain. Close the initiating chat, reconnect from
+another compatible chat and compare analyzer PID and creation time before
+idle eviction. Test full owner exit separately. A successful standalone
+query alone does not establish daemon startup or cleanup.
+
+### Windows fixtures
 
 The Windows fixtures in `tests/support/daemon.rs` use the `e2e-test` feature.
 Only that build accepts `--test-client <pid> <creation-filetime>` for a sibling

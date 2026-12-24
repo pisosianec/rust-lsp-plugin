@@ -50,7 +50,7 @@ fn resolve_rust_analyzer() -> ServerResult<std::ffi::OsString> {
     }
 
     let binary = format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX);
-    if let Some(path) = which(&binary) {
+    if let Some(path) = std::env::var_os("PATH").and_then(|paths| which(&binary, &paths)) {
         Ok(path.into_os_string())
     } else {
         Err("`rust-analyzer` not found in PATH. Install it with rustup component add rust-analyzer"
@@ -58,11 +58,9 @@ fn resolve_rust_analyzer() -> ServerResult<std::ffi::OsString> {
     }
 }
 
-fn which(binary: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths).find_map(|dir| {
-            let candidate = dir.join(binary);
-            candidate.is_file().then_some(candidate)
-        })
+fn which(binary: &str, paths: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    std::env::split_paths(paths).find_map(|dir| {
+        let candidate = dir.join(binary);
+        candidate.is_file().then_some(candidate)
     })
 }

@@ -1,6 +1,7 @@
 //! One listener and one saved registry per verified Windows owner and access scope.
 
 mod access;
+mod activation;
 mod client;
 mod job;
 mod owner;
@@ -54,7 +55,17 @@ pub(super) fn launch() -> ServerResult<()> {
 }
 
 pub(super) fn host_process() -> ServerResult<()> {
-    let owner = Owner::discover().ok_or("no verified desktop owner")?;
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    let owner = match args.as_slice() {
+        [] => Owner::discover().ok_or("no verified desktop owner")?,
+        [flag, config, embedding]
+            if flag == "--codex-config" && embedding.eq_ignore_ascii_case("-Embedding") =>
+        {
+            activation::receive(std::path::Path::new(config))
+                .ok_or("desktop activation unavailable")?
+        }
+        _ => return Err("invalid pipe host arguments".into()),
+    };
     supervise(owner, Mode::Desktop)
 }
 
