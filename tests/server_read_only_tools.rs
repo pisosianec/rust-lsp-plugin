@@ -95,12 +95,10 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
             "position": { "line": 5, "character": 4 }
         }),
     )?;
-    assert!(
-        definitions_result["structuredContent"]["data"][0]["document_path"]
-            .as_str()
-            .expect("definition path")
-            .ends_with("/src/lib.rs")
-    );
+    let definition = definitions_result["structuredContent"]["data"][0]["document_path"]
+        .as_str()
+        .expect("definition path");
+    assert_eq!(Path::new(definition), file_path);
 
     let references_result = call_tool(
         &mut stdin,
@@ -109,7 +107,7 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
         "references",
         json!({
             "workspace_root": workspace_root,
-            "document_path": file_path,
+            "document_path": definition,
             "position": { "line": 5, "character": 4 }
         }),
     )?;

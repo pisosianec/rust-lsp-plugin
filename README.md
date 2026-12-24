@@ -32,6 +32,19 @@ document's enabled cfgs using `analyzer_status`. With VkZ's settings,
 `WindowsCli/src/music/recording.rs`. The analyzer still uses the active
 target. Check mutually exclusive branches in separate configurations.
 
+## Navigation on Windows
+
+Use absolute paths for the workspace and documents. Locations returned by
+the server can be passed directly to another tool, including drive paths
+and UNC shares. For example, pass a definition's `document_path` and
+`range.start` to `references`. Macro expansions can yield multiple targets.
+Use `hover` on the identifier and check a call outside the enclosing macro
+before choosing a declaration.
+
+When the host sets `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`, forward
+those names in the Codex MCP server's `env_vars`. After restarting the server,
+check `OUT_DIR` in `analyzer_status` for a crate with a build script.
+
 ## Build and verify
 
 Run these checks in this directory with stable Rust and the host linker.

@@ -529,12 +529,26 @@ fn normalize_range(range: Range) -> TextRange {
 
 fn uri_to_path(uri: &Uri) -> PathBuf {
     let raw = uri.as_str();
-    raw.strip_prefix("file://")
-        .map(percent_decode_path)
-        .unwrap_or_else(|| PathBuf::from(raw))
+    let Some(path) = raw.strip_prefix("file://") else {
+        return PathBuf::from(raw);
+    };
+    // Keep the two leading separators of a UNC authority. Local drives
+    // have an extra URI slash, and the colon can be percent-encoded.
+    #[cfg(windows)]
+    let path = match path.split_once('/') {
+        Some((host, _)) if host.eq_ignore_ascii_case("localhost") => &path[host.len()..],
+        Some((host, _)) if !host.is_empty() => &raw["file:".len()..],
+        _ => path,
+    };
+    let decoded = percent_decode_path(path);
+    #[cfg(windows)]
+    if matches!(decoded.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+        return PathBuf::from(&decoded[1..]);
+    }
+    PathBuf::from(decoded)
 }
 
-fn percent_decode_path(path: &str) -> PathBuf {
+fn percent_decode_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -554,7 +568,7 @@ fn percent_decode_path(path: &str) -> PathBuf {
         index += 1;
     }
 
-    PathBuf::from(String::from_utf8_lossy(&decoded).into_owned())
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn from_hex_digit(byte: u8) -> Option<u8> {
@@ -1134,11 +1148,42 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn drive_uris_return_reusable_absolute_paths() {
+        for (raw, expected) in [
+            ("file:///e:/src/lib.rs", r"e:\src\lib.rs"),
+            ("file:///C%3A/my%20crate/%C3%A9.rs", r"C:\my crate\é.rs"),
+            ("file://localhost/D:/src/main.rs", r"D:\src\main.rs"),
+        ] {
+            let path = uri_to_path(&Uri::from_str(raw).unwrap());
+            assert!(path.is_absolute(), "{path:?}");
+            assert_eq!(path, PathBuf::from(expected));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_uris_keep_the_server_and_share() {
+        for raw in ["file://host/share/a%20b.rs", "file:////host/share/a%20b.rs"] {
+            let path = uri_to_path(&Uri::from_str(raw).unwrap());
+            assert_eq!(path, PathBuf::from(r"\\host\share\a b.rs"));
+        }
+    }
+
+    #[test]
+    fn non_drive_paths_keep_their_leading_slash() {
+        for path in ["/src/lib.rs", "/a:relative", "/1:/src"] {
+            let uri = Uri::from_str(&format!("file://{path}")).unwrap();
+            assert_eq!(uri_to_path(&uri), PathBuf::from(path));
+        }
+    }
+
     #[test]
     fn invalid_percent_sequences_are_preserved() {
         assert_eq!(
             percent_decode_path("/tmp/workspace/src/percent%2G.rs"),
-            PathBuf::from("/tmp/workspace/src/percent%2G.rs")
+            "/tmp/workspace/src/percent%2G.rs"
         );
     }
 
