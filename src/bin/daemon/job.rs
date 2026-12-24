@@ -1,12 +1,12 @@
-//! A private, innermost job for this daemon and everything it launches.
+//! The private job for this daemon and everything it launches.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+#[path = "../../windows_job.rs"]
+mod windows_job;
+
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::ptr::null_mut;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, IsProcessInJob, JobObjectBasicProcessIdList, QueryInformationJobObject,
     TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -20,33 +20,12 @@ impl Job {
         if !compatible_parent_job(owner_pid) {
             return None;
         }
-        // No name, no inheritable security attributes and no breakaway flags.
-        let raw = unsafe { CreateJobObjectW(null(), null()) };
-        if raw.is_null() {
+        let job = windows_job::kill_on_close().ok()?;
+        // SAFETY: assign only this process, before starting any child.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
             return None;
         }
-        // SAFETY: CreateJobObjectW returned a new handle owned only by this process.
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
-        let mut flags = 0;
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: all buffers are live and sized for the selected information class.
-        // Assign only ourselves, before any code that can launch a subprocess.
-        unsafe {
-            if GetHandleInformation(raw, &mut flags) == 0
-                || flags & HANDLE_FLAG_INHERIT != 0
-                || SetInformationJobObject(
-                    raw,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of_val(&limits) as u32,
-                ) == 0
-                || AssignProcessToJobObject(raw, GetCurrentProcess()) == 0
-            {
-                return None;
-            }
-        }
-        Some(job)
+        Some(Self(job))
     }
 
     pub fn finish(self, code: u32) -> ! {

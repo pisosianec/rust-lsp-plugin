@@ -157,8 +157,7 @@ impl WorkspaceSessionConfig {
         if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(crate::lsp_client::SessionError::Disconnected.into());
         }
-        let mut session = builder.spawn()?;
-        session.bind_shutdown(shutdown);
+        let mut session = builder.spawn_for_host(shutdown)?;
         let timeout = self.request_timeout.unwrap_or(DEFAULT_INITIALIZE_TIMEOUT);
         session.initialize_with_timeout(Some(timeout))?;
         session.wait_until_loaded(self.workspace_loading_timeout);

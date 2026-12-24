@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, BufWriter};
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -155,6 +157,13 @@ impl SessionBuilder {
 
     /// Spawns the configured child process and starts the session runtime.
     pub fn spawn(self) -> Result<Session, SessionError> {
+        self.spawn_for_host(None)
+    }
+
+    pub(super) fn spawn_for_host(
+        self,
+        host_shutdown: Option<CancellationToken>,
+    ) -> Result<Session, SessionError> {
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
@@ -170,6 +179,12 @@ impl SessionBuilder {
             command.env(key, value);
         }
 
+        #[cfg(windows)]
+        let (mut child, job) = match &host_shutdown {
+            Some(stop) => spawn_in_job(command, stop)?,
+            None => (command.spawn().map_err(SessionError::Spawn)?, None),
+        };
+        #[cfg(not(windows))]
         let mut child = command.spawn().map_err(SessionError::Spawn)?;
         let stdin = child
             .stdin
@@ -198,6 +213,8 @@ impl SessionBuilder {
         Ok(Session {
             writer: Mutex::new(BufWriter::new(stdin)),
             child: Mutex::new(child),
+            #[cfg(windows)]
+            job: Mutex::new(job),
             pending,
             next_id: AtomicU64::new(1),
             event_rx: Mutex::new(Some(event_rx)),
@@ -207,8 +224,42 @@ impl SessionBuilder {
             request_timeout: self.request_timeout,
             shutdown_timeout: self.shutdown_timeout,
             shutdown_sent: AtomicBool::new(false),
-            host_shutdown: None,
+            host_shutdown,
         })
+    }
+}
+
+#[cfg(windows)]
+fn spawn_in_job(
+    mut command: Command,
+    stop: &CancellationToken,
+) -> Result<(Child, Option<OwnedHandle>), SessionError> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::{ChildExt, CommandExt};
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, ResumeThread};
+
+    // Even a rustup proxy must enter the nested job before it can spawn.
+    let job = crate::windows_job::kill_on_close().map_err(SessionError::Spawn)?;
+    let mut child = command
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .map_err(SessionError::Spawn)?;
+    // SAFETY: use only the new child's process and primary thread handles.
+    let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+    if assigned == 0 {
+        let error = io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SessionError::Spawn(error));
+    }
+    if stop.is_cancelled() {
+        return Err(SessionError::Disconnected);
+    }
+    match unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } {
+        1 => Ok((child, Some(job))),
+        u32::MAX => Err(SessionError::Spawn(io::Error::last_os_error())),
+        _ => Err(SessionError::Protocol("unexpected child suspend count".into())),
     }
 }
 
@@ -218,6 +269,8 @@ type PendingMap = Arc<Mutex<HashMap<u64, Sender<Result<Value, SessionError>>>>>;
 pub struct Session {
     writer: Mutex<BufWriter<std::process::ChildStdin>>,
     child: Mutex<Child>,
+    #[cfg(windows)]
+    job: Mutex<Option<OwnedHandle>>,
     pending: PendingMap,
     next_id: AtomicU64,
     event_rx: Mutex<Option<Receiver<SessionEvent>>>,
@@ -227,7 +280,7 @@ pub struct Session {
     request_timeout: Option<Duration>,
     shutdown_timeout: Duration,
     shutdown_sent: AtomicBool,
-    pub(super) host_shutdown: Option<CancellationToken>,
+    host_shutdown: Option<CancellationToken>,
 }
 
 impl Session {
@@ -444,6 +497,8 @@ impl Session {
             let mut child = self.child.lock().expect("child poisoned");
             wait_for_child_exit_or_kill(&mut child, self.shutdown_timeout)?
         };
+        #[cfg(windows)]
+        drop(self.job.lock().expect("job poisoned").take());
         join_transport_threads(&self.reader_handle, &self.stderr_handle);
 
         if forced_shutdown {
@@ -462,6 +517,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Close descendant pipe writers before joining either reader.
+        #[cfg(windows)]
+        drop(self.job.get_mut().expect("job poisoned").take());
         if self.shutdown_sent.load(Ordering::SeqCst) {
             return;
         }

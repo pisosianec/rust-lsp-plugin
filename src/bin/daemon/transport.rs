@@ -26,10 +26,17 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(180);
 
 pub(super) async fn relay(pipe: NamedPipeClient) -> io::Result<()> {
     let (read, write) = tokio::io::split(pipe);
-    tokio::select! {
+    let result = tokio::select! {
         result = forward(tokio::io::stdin(), write, Destination::Pipe) => result,
-        result = forward(read, tokio::io::stdout(), Destination::Stdout) => result,
-    }
+        result = forward(read, tokio::io::stdout(), Destination::Stdout) => {
+            result.and(Err(ErrorKind::UnexpectedEof.into()))
+        }
+    };
+    // A dead stream cannot safely carry a fabricated JSON-RPC reply. Report
+    // the loss on the frontend's stderr, even for a clean pipe EOF.
+    result.map_err(|error| io::Error::new(error.kind(),
+        "MCP daemon connection interrupted. Private buffers lost. Start a new connection and reopen current text. Pending edits have unknown outcomes. Do not replay them."
+    ))
 }
 
 #[derive(Clone, Copy)]

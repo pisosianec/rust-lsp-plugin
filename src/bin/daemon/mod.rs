@@ -26,6 +26,18 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects, Wa
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_CLIENTS: usize = 16;
+const DEFAULT_IDLE_SECONDS: u64 = 12 * 60;
+const SWEEP_PERIOD: Duration = Duration::from_secs(30);
+const ANALYZER_REQUEST_LIMIT: Duration = Duration::from_secs(60);
+
+fn idle_limit() -> Duration {
+    let seconds = std::env::var("RUST_LSP_PLUGIN_IDLE_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_IDLE_SECONDS);
+    Duration::from_secs(seconds)
+}
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -110,7 +122,9 @@ async fn host(owner: Arc<Owner>, mode: Mode, stop: CancellationToken) -> ServerR
     // Keep the registry alive without counting a synthetic client.
     host.state().disconnect();
     host.state().set_workspace_session_config(
-        WorkspaceSessionConfig::new(&scope.program).access_context(&scope.key),
+        WorkspaceSessionConfig::new(&scope.program)
+            .access_context(&scope.key)
+            .request_timeout(ANALYZER_REQUEST_LIMIT),
     );
     let mut security = scope.access.security().ok_or("daemon security unavailable")?;
     let name = scope.pipe_name();
@@ -126,10 +140,22 @@ async fn host(owner: Arc<Owner>, mode: Mode, stop: CancellationToken) -> ServerR
     };
     let mut listener = bind(true)?;
     let mut clients = JoinSet::new();
+    let limit = idle_limit();
+    let maintenance = async {
+        loop {
+            tokio::time::sleep(limit.min(SWEEP_PERIOD)).await;
+            let state = host.state();
+            // At most one sweep in flight. Dropping this future never waits
+            // for a child or delays the supervisor's hard deadline.
+            let _ = tokio::task::spawn_blocking(move || state.evict_idle(limit)).await;
+        }
+    };
+    tokio::pin!(maintenance);
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
+            _ = &mut maintenance => break,
             _ = clients.join_next(), if !clients.is_empty() => {}
             connected = listener.connect() => {
                 // Keep at least one server handle open across every handoff,

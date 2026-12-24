@@ -303,6 +303,7 @@ fn concurrent_startup_and_operations_do_not_block_another_root() -> Result<(), B
         let first = scope.spawn(|| pid(&state, &a));
         wait_for_start(&a);
         let second = scope.spawn(|| pid(&state, &a));
+        state.evict_idle(Duration::ZERO);
         let other = pid(&state, &b)?;
         fs::remove_file(a.join("mock-hold"))?;
         let first = first.join().unwrap()?;
@@ -325,8 +326,11 @@ fn concurrent_startup_and_operations_do_not_block_another_root() -> Result<(), B
         });
         waiting.recv_timeout(Duration::from_secs(5))?;
         assert_eq!(pid(&state, &b)?, other);
+        state.evict_idle(Duration::ZERO);
         release.send(())?;
         busy.join().unwrap()?;
+        assert_eq!(pid(&state, &a)?, first);
+        assert_ne!(pid(&state, &b)?, other);
         Ok(())
     })?;
     drop(state);
@@ -336,18 +340,30 @@ fn concurrent_startup_and_operations_do_not_block_another_root() -> Result<(), B
 }
 
 #[test]
-fn failed_startup_and_disconnection_allow_a_fresh_attempt() -> Result<(), Box<dyn Error>> {
+fn failed_startup_and_disconnection_throttle_only_the_affected_queue() -> Result<(), Box<dyn Error>> {
     let state = configured_server().state();
     let root = create_temp_workspace("recovery");
+    let other = create_temp_workspace("unaffected");
+    let healthy = pid(&state, &other)?;
     fs::write(root.join("mock-fail"), "")?;
     assert!(pid(&state, &root).is_err());
     fs::remove_file(root.join("mock-fail"))?;
+    for _ in 0..3 {
+        assert_eq!(pid(&state, &root).unwrap_err().kind, ServerErrorKind::NotReady);
+    }
+    assert_eq!(fs::read_to_string(root.join("mock-starts"))?.lines().count(), 1);
+    assert_eq!(pid(&state, &other)?, healthy);
+    thread::sleep(Duration::from_secs(1));
     let recovered = pid(&state, &root)?;
     assert_eq!(pid(&state, &root)?, recovered);
     let lost = state.with_workspace_session(&root, "disconnect", |session| {
         session.request("disconnect", Value::Null)
     });
     assert!(lost.is_err());
+    let delayed = pid(&state, &root).unwrap_err();
+    assert_eq!(delayed.kind, ServerErrorKind::NotReady);
+    assert!(delayed.details.unwrap()["retry_after_ms"].as_u64().unwrap() > 1000);
+    thread::sleep(Duration::from_secs(2));
     pid(&state, &root)?;
     assert_eq!(
         fs::read_to_string(root.join("mock-starts"))?.lines().count(),
@@ -355,6 +371,7 @@ fn failed_startup_and_disconnection_allow_a_fresh_attempt() -> Result<(), Box<dy
     );
     drop(state);
     remove_temp_workspace(&root);
+    remove_temp_workspace(&other);
     Ok(())
 }
 
@@ -504,14 +521,18 @@ fn private_recovery_preserves_buffers_only_within_the_same_access_context()
     );
 
     fs::write(&source, "fn disk_edit() {}")?;
+    client.evict_idle(Duration::ZERO);
     assert_eq!(inspect()?["pid"], initial["pid"]);
     let lost = client.with_workspace_session(&root, "disconnect", |session| {
         session.request("disconnect", Value::Null)
     });
     assert!(lost.is_err());
+    thread::sleep(Duration::from_secs(1));
     fs::write(root.join("mock-fail"), "")?;
     assert!(inspect().is_err());
     fs::remove_file(root.join("mock-fail"))?;
+    client.evict_idle(Duration::ZERO);
+    thread::sleep(Duration::from_secs(2));
     assert_eq!(&inspect()?["open_documents"], documents);
 
     fs::write(

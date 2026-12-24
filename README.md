@@ -55,13 +55,34 @@ Failed startup or synchronization keeps those buffers for a later request.
 The failed operation is never replayed automatically. Closing a buffer
 requires neither a working analyzer nor valid Cargo settings.
 
+Recovery is demand-driven. Queued requests share a failed launch. After a
+failure a new request can start an analyzer after 1 second. Further failures
+within 60 seconds double the delay up to 30 seconds. During the delay the
+server returns `not_ready` with `retry_after_ms`. An isolated exit detected
+between requests allows one fresh start before dispatch. The delay belongs
+to the saved root or the specific private view and host configuration.
+It never sleeps a worker or schedules a restart. A private recovery sends
+only the last tracked snapshots as opens to a new process.
+
 ## Windows daemon lifetime
 
 The default command and `--daemon` serve one stdio client per launch. On
 Windows they try a local named pipe before reading stdin. Pass `--standalone`
 to bypass discovery and IPC for that launch. Other platforms run standalone.
-The last chat can disconnect and a new chat can use the same saved sessions
-while the owner lives. There is no idle eviction yet.
+The listener stays available with zero clients or zero analyzers until
+owner exit. An open stdio connection does not keep saved workspaces warm.
+
+The daemon defaults to **12 minutes** of inactivity per saved workspace.
+This provisional midpoint of the 10–15 minute range gives short chat gaps
+some margin while bounding retention on longer breaks. Set
+`RUST_LSP_PLUGIN_IDLE_SECONDS` to a positive integer in the launch environment
+to override it. Missing, zero or invalid values use 720 seconds. The setting
+participates in the existing environment compatibility check. Each sweep
+waits 30 seconds or the configured interval, whichever is shorter. The
+interval starts at operation completion. Queued, starting and dispatched
+work and live or recovering private buffers are protected. Last close,
+cancelled unused opens and disconnect release unused private processes
+without waiting for the sweep. No idle timer applies to standalone stdio.
 
 Discovery walks the launch ancestry through wrappers, checking the Windows
 session, process creation order and liveness on open handles. It recognizes
@@ -96,7 +117,9 @@ progress and private documents. Only newline-delimited MCP reaches stdout.
 Failure before the handshake completes allows standalone fallback. Once
 forwarding starts, interruption ends this connection. There is no automatic
 reconnect or replay, including when the outcome of an edit is unknown.
-Initialize a fresh client and explicitly open any current unsaved text.
+On daemon loss the frontend reports the loss of private buffers on stderr
+and exits. Initialize a fresh client and explicitly open any current unsaved
+text. Only a fresh launch can start a replacement daemon.
 
 The host admits 16 connections including handshakes. Each has up to 16 pending
 requests (16 MiB combined input), 16 queued replies or notifications and an
@@ -104,7 +127,7 @@ requests (16 MiB combined input), 16 queued replies or notifications and an
 handshake. MCP initialization has 30 s, partial frames and writes 15 s, and
 pending requests 180 s. Overflow, incomplete frames, duplicate outstanding
 IDs and timeouts close the affected connection. An initialized idle chat has
-no request deadline.
+no request deadline. Supervised LSP response waits have a 60 s timeout.
 
 Before launching any analyzer the daemon joins a private unnamed Windows
 [job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
@@ -114,6 +137,14 @@ An inherited job must already contain the owner and permit
 The daemon never assigns Codex, an existing analyzer or the launcher to its
 job. Descendants launched inside the job include rustup proxies, analyzers,
 proc-macro servers and Cargo workers.
+
+Each supervised analyzer also has its own
+[nested job](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs).
+The daemon creates the child suspended and assigns it before
+[resuming its primary thread](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-resumethread)
+(Rust 1.100 or later on Windows). Failure to contain that child fails its
+launch. Eviction and recovery close only the affected subtree before joining
+pipe readers. The outer job still covers all trees on owner or daemon exit.
 
 The process main thread waits on the owner and runtime thread independently
 of MCP and LSP. Owner exit stops admission and cancels active waits. Ready

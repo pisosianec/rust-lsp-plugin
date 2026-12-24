@@ -302,6 +302,13 @@ impl WorkspaceSessionBuilder {
 
     /// Spawns the child process and creates a pre-initialize workspace session.
     pub fn spawn(self) -> Result<WorkspaceSession, WorkspaceSessionError> {
+        self.spawn_for_host(None)
+    }
+
+    pub(crate) fn spawn_for_host(
+        self,
+        shutdown: Option<CancellationToken>,
+    ) -> Result<WorkspaceSession, WorkspaceSessionError> {
         let workspace_root = absolutize_path(self.workspace_root)?;
         let workspace_uri = file_uri_from_path(&workspace_root);
 
@@ -316,7 +323,7 @@ impl WorkspaceSessionBuilder {
             session_builder = session_builder.env(key, value);
         }
 
-        let session = session_builder.spawn()?;
+        let session = session_builder.spawn_for_host(shutdown)?;
         let events = session
             .take_event_receiver()
             .ok_or(WorkspaceSessionError::MissingEventReceiver)?;
@@ -370,10 +377,6 @@ pub struct WorkspaceSession {
 }
 
 impl WorkspaceSession {
-    pub(crate) fn bind_shutdown(&mut self, shutdown: Option<CancellationToken>) {
-        self.session.host_shutdown = shutdown;
-    }
-
     pub(crate) fn shutdown_if_stopping(&mut self) {
         self.session.shutdown_if_stopping();
     }

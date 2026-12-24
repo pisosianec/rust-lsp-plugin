@@ -5,3 +5,6 @@
 
 pub mod lsp_client;
 pub mod mcp_server;
+
+#[cfg(windows)]
+mod windows_job;

@@ -66,7 +66,7 @@ fn connect(owner: &Child, start: bool) -> Disposable {
     if !start {
         client.arg("--attach-only");
     }
-    client.stdin(Stdio::piped()).stdout(Stdio::piped());
+    client.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Disposable(client.spawn().unwrap())
 }
 
@@ -214,10 +214,21 @@ fn owner_crash_interrupts_initialization_and_a_blocked_request() {
 
 #[test]
 fn daemon_crash_releases_the_job_without_touching_the_owner() {
+    use std::io::Read;
+
     let mut tree = Tree::start(Some("mock-hold"));
     tree.daemon.0.kill().unwrap();
     tree.assert_released();
     assert_eq!(wait(&tree.owner.0, 0), WAIT_TIMEOUT);
+    let mut report = String::new();
+    tree.client.0.stderr.take().unwrap().read_to_string(&mut report).unwrap();
+    assert!(report.contains("Private buffers lost"));
+    assert!(!report.contains("fn a()"));
+    fs::remove_file(tree.root.join("mock-hold")).unwrap();
+    let mut fresh = Chat::initialize(connect(&tree.owner.0, true));
+    fresh.analyzer(&tree.root);
+    fresh.close();
+    assert_eq!(fs::read_to_string(tree.root.join("mock-starts")).unwrap().lines().count(), 2);
 }
 
 #[test]
@@ -261,6 +272,39 @@ impl Chat {
         drop(self.input);
         wait_for_exit(&mut self.child.0, Duration::from_secs(3)).unwrap();
     }
+}
+
+#[test]
+fn idle_sweep_releases_only_the_saved_tree_while_stdio_remains_connected() {
+    let owner = owner();
+    let saved = create_temp_workspace("idle-saved");
+    let private = create_temp_workspace("idle-private");
+    let file = private.join("lib.rs");
+    fs::write(&file, "").unwrap();
+    let mut command = command("--test-client", &owner.0, birth(&owner.0));
+    command.env("RUST_LSP_PLUGIN_IDLE_SECONDS", "1")
+        .stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut chat = Chat::initialize(Disposable(command.spawn().unwrap()));
+    chat.tool("open_document", json!({
+        "workspace_root": private, "document_path": file, "text": "fn unsaved() {}"
+    }));
+    let held = observe(&private, "mock-starts");
+    let held_worker = observe(&private, "mock-worker");
+    chat.analyzer(&saved);
+    let idle = observe(&saved, "mock-starts");
+    let worker = observe(&saved, "mock-worker");
+    assert_eq!(wait(&idle, 5000), WAIT_OBJECT_0);
+    assert_eq!(wait(&worker, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    assert_eq!(wait(&held, 0), WAIT_TIMEOUT);
+    chat.tool("close_document", json!({ "workspace_root": private, "document_path": file }));
+    assert_eq!(wait(&held, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    assert_eq!(wait(&held_worker, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    chat.analyzer(&saved);
+    assert_eq!(fs::read_to_string(saved.join("mock-starts")).unwrap().lines().count(), 2);
+    chat.close();
+    drop(owner);
+    remove_temp_workspace(&saved);
+    remove_temp_workspace(&private);
 }
 
 #[test]

@@ -12,7 +12,8 @@ use crate::lsp_client::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -38,37 +39,85 @@ struct Registry {
 #[derive(Default)]
 struct Client {
     last_root: Option<PathBuf>,
-    views: HashMap<PathBuf, View>,
-}
-
-// Concurrent requests hold the same queue even before the first didOpen.
-// Only open buffers pin it between requests. A cancelled startup can serve
-// a queued open, but cannot leave an unused analyzer behind.
-#[derive(Default)]
-struct View {
-    queue: Weak<AsyncMutex<Entry>>,
-    pinned: Option<Arc<AsyncMutex<Entry>>>,
-}
-
-impl View {
-    fn reserve(&mut self) -> Arc<AsyncMutex<Entry>> {
-        self.queue.upgrade().unwrap_or_else(|| {
-            let entry = Arc::default();
-            self.queue = Arc::downgrade(&entry);
-            entry
-        })
-    }
+    // Retain the queue across failed opens so a new request cannot bypass
+    // the restart delay. Only open buffers keep a private process alive.
+    views: HashMap<PathBuf, Arc<AsyncMutex<Entry>>>,
 }
 
 #[derive(Default)]
 struct Entry {
     live: Option<LiveSession>,
-    startup_error: Option<ServerError>,
+    last_used: Option<Instant>,
+    failure: Option<Failure>,
     // Populated only while recovering a private analyzer.
     pending: HashMap<PathBuf, TrackedDocument>,
 }
 
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+struct Failure {
+    config: Arc<WorkspaceSessionConfig>,
+    at: Instant,
+    delay: Duration,
+    error: ServerError,
+}
+
 impl Entry {
+    fn failed(&mut self, reservation: &Reservation, error: ServerError) -> ServerError {
+        self.retire();
+        let at = Instant::now();
+        let delay = self
+            .failure
+            .as_ref()
+            .filter(|last| {
+                Arc::ptr_eq(&last.config, &reservation.config)
+                    && at.duration_since(last.at) < FAILURE_WINDOW
+            })
+            .map_or(Duration::from_secs(1), |last| {
+                (last.delay * 2).min(MAX_RESTART_DELAY)
+            });
+        self.failure = Some(Failure {
+            config: reservation.config.clone(),
+            at,
+            delay,
+            error: error.clone(),
+        });
+        error
+    }
+
+    fn check_restart(&self, reservation: &Reservation) -> Result<(), ServerError> {
+        if let Some(last) = &self.failure
+            && Arc::ptr_eq(&last.config, &reservation.config)
+        {
+            // All callers queued on a failed attempt see its original error.
+            if reservation.arrived <= last.at {
+                return Err(last.error.clone());
+            }
+            if reservation.arrived < last.at + last.delay {
+                return Err(ServerError::not_ready("rust-analyzer restart delayed")
+                    .with_details(serde_json::json!({
+                        "retry_after_ms": (last.at + last.delay)
+                            .saturating_duration_since(Instant::now()).as_millis()
+                    })));
+            }
+        }
+        Ok(())
+    }
+
+    fn idle(&self, now: Instant, limit: Duration) -> bool {
+        if self.has_documents() {
+            return false;
+        }
+        if self.live.is_none() {
+            return self.failure.as_ref().is_none_or(|failure| {
+                now.saturating_duration_since(failure.at) >= FAILURE_WINDOW
+            });
+        }
+        self.last_used
+            .is_none_or(|last| now.saturating_duration_since(last) >= limit)
+    }
+
     fn session(&mut self) -> &mut WorkspaceSession {
         &mut self.live.as_mut().expect("session ready").session
     }
@@ -130,14 +179,12 @@ impl Entry {
 }
 
 fn transport_lost(error: &WorkspaceSessionError) -> bool {
-    match error {
-        WorkspaceSessionError::Session(SessionError::Disconnected) => true,
-        WorkspaceSessionError::Session(SessionError::Io(error)) => matches!(
-            error.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
-        ),
-        _ => false,
-    }
+    matches!(
+        error,
+        WorkspaceSessionError::Session(
+            SessionError::Disconnected | SessionError::Io(_) | SessionError::RequestTimeout { .. }
+        )
+    )
 }
 
 struct LiveSession {
@@ -177,6 +224,7 @@ impl Operation {
 }
 
 struct Reservation {
+    arrived: Instant,
     root: PathBuf,
     config: Arc<WorkspaceSessionConfig>,
     shutdown: Option<CancellationToken>,
@@ -251,11 +299,34 @@ impl ServerState {
         // threads on the daemon's shared pipe driver.
         if supervised
             && let Some(client) = retired
-            && client.views.values().any(|view| view.pinned.is_some())
+            && !client.views.is_empty()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn_blocking(move || drop(client));
         }
+    }
+
+    /// Sweep a supervised registry on a blocking worker. The map lock prevents
+    /// new reservations. Exclusive Arc access excludes waiters, startup and
+    /// dispatched work, even after cancellation of the originating future.
+    pub fn evict_idle(&self, limit: Duration) {
+        let mut retired = Vec::new();
+        {
+            let mut registry = self.registry();
+            if registry.stopping() {
+                return;
+            }
+            let now = Instant::now();
+            let idle = |_: &PathBuf, queue: &mut Arc<AsyncMutex<Entry>>| {
+                Arc::get_mut(queue).is_some_and(|mutex| mutex.get_mut().idle(now, limit))
+            };
+            retired.extend(registry.roots.extract_if(idle));
+            for client in registry.clients.values_mut() {
+                retired.extend(client.views.extract_if(idle));
+            }
+        }
+        // Never kill a child or wait for stdio threads under the registry lock.
+        drop(retired);
     }
 
     /// A different access policy invalidates all buffers. Within one policy a
@@ -307,6 +378,7 @@ impl ServerState {
         &self,
         path: &Path,
         config: Arc<WorkspaceSessionConfig>,
+        arrived: Instant,
     ) -> Result<Reservation, ServerError> {
         let root = root_key(&normalize_workspace_root(path)?);
         let mut registry = self.registry();
@@ -316,9 +388,10 @@ impl ServerState {
             .views
             .entry(root.clone())
             .or_default()
-            .reserve();
+            .clone();
         let saved = registry.roots.entry(root.clone()).or_default().clone();
         Ok(Reservation {
+            arrived,
             root,
             config,
             shutdown: registry.shutdown.clone(),
@@ -341,7 +414,7 @@ impl ServerState {
             "open_document" => Operation::Open,
             _ => Operation::Workspace(operation),
         };
-        let reservation = self.reserve(root.as_ref(), self.config()?)?;
+        let reservation = self.reserve(root.as_ref(), self.config()?, Instant::now())?;
         let mut view = reservation.view.blocking_lock();
         let mut saved = request
             .uses_saved(&view)
@@ -395,7 +468,8 @@ impl ServerState {
         let operation = request.name();
         let failed =
             || ServerError::internal("workspace operation task failed").with_operation(operation);
-        let reservation = task::spawn_blocking(move || state.reserve(&root, config))
+        let arrived = Instant::now();
+        let reservation = task::spawn_blocking(move || state.reserve(&root, config, arrived))
             .await
             .map_err(|_| failed())??;
 
@@ -433,10 +507,6 @@ impl ServerState {
         private: bool,
         reload: bool,
     ) -> Result<Option<CargoSettings>, ServerError> {
-        if let Some(error) = &entry.startup_error {
-            return Err(error.clone());
-        }
-
         // Validate after admission. Invalid input leaves the running session intact.
         let root = &reservation.root;
         let settings = cargo_settings::read(root)?;
@@ -454,24 +524,24 @@ impl ServerState {
         }
 
         self.registry().check(self.client, reservation)?;
-        entry.retire();
-        let mut live = match LiveSession::start(reservation, launch, settings) {
-            Ok(live) => live,
-            Err(error) => {
-                // Share the failure with waiters on this launch. A private view
-                // with pending buffers must remain recoverable on the next call.
-                if !entry.has_documents() {
-                    entry.startup_error = Some(error.clone());
-                }
-                if !private {
-                    self.registry().remove_saved(reservation);
-                }
+        if entry.live.as_ref().is_some_and(|live| !live.healthy()) {
+            // An exit between calls can be recovered before dispatch. Repeated
+            // short-lived launches must not turn a queue into a restart loop.
+            let error = entry.failed(reservation, SessionError::Disconnected.into());
+            if entry.failure.as_ref().is_some_and(|f| f.delay > Duration::from_secs(1)) {
                 return Err(error);
             }
-        };
+        } else {
+            entry.check_restart(reservation)?;
+        }
+        entry.retire();
+        let mut live = LiveSession::start(reservation, launch, settings)
+            .map_err(|error| entry.failed(reservation, error))?;
         if private {
             self.registry().check(self.client, reservation)?;
-            live.session.restore_documents(&mut entry.pending)?;
+            if let Err(error) = live.session.restore_documents(&mut entry.pending) {
+                return Err(entry.failed(reservation, error.into()));
+            }
         } else {
             live.session.restrict_to_saved_files();
         }
@@ -496,6 +566,25 @@ impl ServerState {
         }
         let private = saved.is_none();
         let entry = saved.unwrap_or(view);
+        let result = self.execute(reservation, entry, private, request, cancelled, f);
+        // This also covers a cancelled open after startup and a failed recovery.
+        // A detached queue has no path back into the registry.
+        if private && !entry.has_documents() {
+            entry.live = None;
+        }
+        entry.last_used = Some(Instant::now());
+        result
+    }
+
+    fn execute<T>(
+        &self,
+        reservation: &Reservation,
+        entry: &mut Entry,
+        private: bool,
+        request: Operation,
+        cancelled: impl Fn() -> bool,
+        f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
+    ) -> Result<T, ServerError> {
         let reload = request.name() == RELOAD_WORKSPACE;
         let update = if matches!(request, Operation::Close) {
             None
@@ -515,8 +604,7 @@ impl ServerState {
         if let Some(settings) = update {
             let live = entry.live.as_mut().expect("session ready");
             if let Err(error) = live.update(settings, reload) {
-                entry.retire();
-                return Err(error);
+                return Err(entry.failed(reservation, error));
             }
             // An explicit reload and its settings notification are one operation.
             if !reload {
@@ -531,21 +619,15 @@ impl ServerState {
             || result.as_ref().is_err_and(transport_lost)
             || (changing_on_reload && result.is_err())
         {
-            entry.retire();
-        }
-        if private {
-            let open = entry.has_documents();
-            if !open {
-                entry.live = None;
-            }
-            // A disconnect or trust change can race a dispatched operation.
-            // Never recreate a view or pin it into a different generation.
-            if let Ok(client) = self.registry().client(self.client)
-                && let Some(view) = client.views.get_mut(&reservation.root)
-                && view.queue.ptr_eq(&Arc::downgrade(&reservation.view))
-            {
-                view.pinned = open.then(|| reservation.view.clone());
-            }
+            return match result {
+                Err(error) => Err(entry.failed(reservation, error.into())),
+                Ok(value) => {
+                    // An edit already committed to the tracked snapshot must
+                    // not look like a failed edit that needs resubmission.
+                    entry.failed(reservation, SessionError::Disconnected.into());
+                    Ok(value)
+                }
+            };
         }
         result.map_err(ServerError::from)
     }
@@ -582,16 +664,6 @@ impl Registry {
     fn check(&mut self, id: ClientId, reservation: &Reservation) -> Result<&mut Client, ServerError> {
         self.check_config(&reservation.config)?;
         self.client(id)
-    }
-
-    fn remove_saved(&mut self, reservation: &Reservation) {
-        if self
-            .roots
-            .get(&reservation.root)
-            .is_some_and(|current| Arc::ptr_eq(current, &reservation.saved))
-        {
-            self.roots.remove(&reservation.root);
-        }
     }
 }
 
