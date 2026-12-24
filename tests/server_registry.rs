@@ -13,18 +13,20 @@ fn workspace_session_reuses_existing_session_for_the_same_root() -> Result<(), B
     let server = configured_server();
     let workspace_root = create_temp_workspace("session-reuse");
 
-    let first_state = server
-        .state()
-        .with_workspace_session(&workspace_root, "request", |session| {
-            assert_eq!(session.phase(), WorkspaceSessionPhase::Ready);
-            session.request("state", json!(null))
-        })?;
-    let second_state = server
-        .state()
-        .with_workspace_session(&workspace_root, "request", |session| {
-            assert_eq!(session.phase(), WorkspaceSessionPhase::Ready);
-            session.request("state", json!(null))
-        })?;
+    let first_state =
+        server
+            .state()
+            .with_workspace_session(&workspace_root, "request", |session| {
+                assert_eq!(session.phase(), WorkspaceSessionPhase::Ready);
+                session.request("state", json!(null))
+            })?;
+    let second_state =
+        server
+            .state()
+            .with_workspace_session(&workspace_root, "request", |session| {
+                assert_eq!(session.phase(), WorkspaceSessionPhase::Ready);
+                session.request("state", json!(null))
+            })?;
 
     assert_eq!(
         first_state["initialize_params"]["rootPath"],
@@ -72,18 +74,26 @@ fn workspace_session_returns_structured_errors_for_invalid_roots() -> Result<(),
 
     let relative_error = server
         .state()
-        .with_workspace_session(PathBuf::from("relative/root"), "request", |_session| -> Result<(), rust_lsp_plugin::lsp_client::WorkspaceSessionError> {
-            unreachable!("relative roots should fail before routing")
-        })
+        .with_workspace_session(
+            PathBuf::from("relative/root"),
+            "request",
+            |_session| -> Result<(), rust_lsp_plugin::lsp_client::WorkspaceSessionError> {
+                unreachable!("relative roots should fail before routing")
+            },
+        )
         .expect_err("relative root should be rejected");
     assert_eq!(relative_error.kind, ServerErrorKind::InvalidInput);
 
     let nonexistent = PathBuf::from("/tmp/rust-lsp-plugin-nonexistent-root-that-does-not-exist");
     let nonexistent_error = server
         .state()
-        .with_workspace_session(&nonexistent, "request", |_session| -> Result<(), rust_lsp_plugin::lsp_client::WorkspaceSessionError> {
-            unreachable!("nonexistent roots should fail before routing")
-        })
+        .with_workspace_session(
+            &nonexistent,
+            "request",
+            |_session| -> Result<(), rust_lsp_plugin::lsp_client::WorkspaceSessionError> {
+                unreachable!("nonexistent roots should fail before routing")
+            },
+        )
         .expect_err("nonexistent root should be rejected");
     assert_eq!(nonexistent_error.kind, ServerErrorKind::InvalidInput);
 

@@ -71,9 +71,7 @@ fn exposes_typed_rust_analyzer_extension_requests() -> Result<(), Box<dyn Error>
 
     let direct_expand: Option<ExpandedMacro> =
         session.request_typed::<ExpandMacro>(rust_lsp_plugin::lsp_client::ExpandMacroParams {
-            text_document: lsp_types::TextDocumentIdentifier::new(
-                session.workspace_uri().parse()?,
-            ),
+            text_document: lsp_types::TextDocumentIdentifier::new(session.workspace_uri().parse()?),
             position,
         })?;
     assert_eq!(direct_expand, expanded);

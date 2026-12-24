@@ -965,13 +965,9 @@ impl WorkspaceSession {
     /// Handles a single event during the loading drain loop. Returns `false` on transport error.
     fn handle_loading_event(&mut self, event: SessionEvent) -> bool {
         match event {
-            SessionEvent::ServerRequest(request)
-                if request.method == "workspace/configuration" =>
-            {
-                let response = configuration_response(
-                    &self.workspace_configuration,
-                    Some(&request.params),
-                );
+            SessionEvent::ServerRequest(request) if request.method == "workspace/configuration" => {
+                let response =
+                    configuration_response(&self.workspace_configuration, Some(&request.params));
                 self.session.respond(request.id, response).is_ok()
             }
             SessionEvent::ServerRequest(request)
@@ -1120,10 +1116,10 @@ impl WorkspaceSession {
                     .map(str::to_owned);
                 self.loading_state = WorkspaceLoadingState::InProgress { message };
             }
-            Some("end") if self.active_progress.remove(&token_key) => {
-                if self.active_progress.is_empty() {
-                    self.loading_state = WorkspaceLoadingState::Ready;
-                }
+            Some("end")
+                if self.active_progress.remove(&token_key) && self.active_progress.is_empty() =>
+            {
+                self.loading_state = WorkspaceLoadingState::Ready;
             }
             _ => {}
         }

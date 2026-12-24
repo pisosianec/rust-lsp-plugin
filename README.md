@@ -1,40 +1,20 @@
-# rust-lsp-plugin
+# Rust LSP server for Codex
 
-This repository is a Codex plugin that adds LSP support for Rust via `rust-analyzer`.
+This local fork contains the MCP server and tests from
+[fedemagnani/rust-lsp-plugin at 21a1f9b](https://github.com/fedemagnani/rust-lsp-plugin/tree/21a1f9b14b2614d7cb9a41c9db6081d279c906bd).
+It omits the marketplace package and the upstream installation scripts.
+The nested Cargo workspace keeps the server, lockfile and mock analyzer
+independent of the application. See the [development rules](../../DEVELOPMENT.md).
 
-The plugin is made of:
+Install `rust-analyzer` on PATH. The server resolves `rust-analyzer.exe` on
+Windows. No test binary override is needed for an installed analyzer.
 
-- a stdio MCP server: exposing `rust-analyzer` features via MCP tools
-- a skill: for installing the MCP server binaries, and for guiding the agent to use it.
+Run these checks in this directory with stable Rust and the host linker.
 
-## Prerequisites
-
-Install `rust-analyzer` so the server can find it on PATH:
-
-```bash
-rustup component add rust-analyzer
+```powershell
+cargo fmt --all --check
+cargo test --locked
+cargo test --locked --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo build --locked --release --bin rust-lsp-plugin
 ```
-
-## Manual Installation
-
-### 1. Install the server
-
-```bash
-cargo install --git https://github.com/fedemagnani/rust-lsp-plugin
-```
-
-### 2. Install the agent skill
-
-```bash
-npx skills add https://github.com/fedemagnani/rust-lsp-plugin
-```
-
-### 3. Add the MCP server to codex
-
-```bash
-codex mcp add rust-lsp-plugin -- rust-lsp-plugin
-```
-
-The server manages a single rust-analyzer session at a time. The workspace root is set
-automatically on the first tool call. If a tool call targets a different workspace root, the
-previous session is shut down and replaced.

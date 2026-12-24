@@ -183,11 +183,13 @@ fn mcp_server_exercises_stateful_tool_flows() -> Result<(), Box<dyn Error>> {
         open_result["structuredContent"]["data"]["version"],
         json!(0)
     );
-    assert!(
-        open_result["structuredContent"]["data"]["document_path"]
-            .as_str()
-            .unwrap()
-            .ends_with("/src/lib.rs"),
+    assert_eq!(
+        fs::canonicalize(
+            open_result["structuredContent"]["data"]["document_path"]
+                .as_str()
+                .unwrap()
+        )?,
+        fs::canonicalize(&file)?,
     );
 
     // -- change_document --
@@ -247,11 +249,13 @@ fn mcp_server_exercises_stateful_tool_flows() -> Result<(), Box<dyn Error>> {
         }),
     )?;
     next_id += 1;
-    assert!(
-        close_result["structuredContent"]["data"]["document_path"]
-            .as_str()
-            .unwrap()
-            .ends_with("/src/lib.rs"),
+    assert_eq!(
+        fs::canonicalize(
+            close_result["structuredContent"]["data"]["document_path"]
+                .as_str()
+                .unwrap()
+        )?,
+        fs::canonicalize(&file)?,
     );
 
     // -- reload_workspace --

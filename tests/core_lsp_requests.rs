@@ -133,11 +133,13 @@ fn exposes_typed_core_lsp_requests() -> Result<(), Box<dyn Error>> {
     let edits = edit
         .changes
         .as_ref()
-        .and_then(|changes: &std::collections::HashMap<lsp_types::Uri, Vec<lsp_types::TextEdit>>| {
-            changes
-                .iter()
-                .find_map(|(uri, edits)| (uri == &file_uri).then_some(edits))
-        })
+        .and_then(
+            |changes: &std::collections::HashMap<lsp_types::Uri, Vec<lsp_types::TextEdit>>| {
+                changes
+                    .iter()
+                    .find_map(|(uri, edits)| (uri == &file_uri).then_some(edits))
+            },
+        )
         .expect("edits for file");
     assert_eq!(edits.len(), 1);
     assert_eq!(edits[0].new_text, "meaning");

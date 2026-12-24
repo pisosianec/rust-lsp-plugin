@@ -182,12 +182,18 @@ impl From<SessionError> for ServerError {
             SessionError::RequestTimeout { method, timeout } => Self::timeout(method, timeout),
             SessionError::Protocol(message) => Self::protocol(message),
             SessionError::Disconnected => Self::internal("rust-analyzer session disconnected"),
-            SessionError::ServerError(error) => Self::protocol(format!(
-                "rust-analyzer request failed: {}",
-                error.message
-            )),
-            SessionError::ProcessExitTimeout { timeout } => Self::new(ServerErrorKind::Timeout, format!("shutdown timed out after {:?}", timeout)).with_operation("shutdown").with_details(json!({ "timeout_ms": timeout.as_millis() })),
-            SessionError::Spawn(error) | SessionError::Io(error) => Self::internal(error.to_string()),
+            SessionError::ServerError(error) => {
+                Self::protocol(format!("rust-analyzer request failed: {}", error.message))
+            }
+            SessionError::ProcessExitTimeout { timeout } => Self::new(
+                ServerErrorKind::Timeout,
+                format!("shutdown timed out after {:?}", timeout),
+            )
+            .with_operation("shutdown")
+            .with_details(json!({ "timeout_ms": timeout.as_millis() })),
+            SessionError::Spawn(error) | SessionError::Io(error) => {
+                Self::internal(error.to_string())
+            }
             SessionError::MissingPipe(pipe) => {
                 Self::internal(format!("child process missing {pipe} pipe"))
             }
@@ -221,9 +227,7 @@ impl From<WorkspaceSessionError> for ServerError {
             WorkspaceSessionError::MissingEventReceiver => {
                 Self::internal("workspace session is missing its event receiver")
             }
-            WorkspaceSessionError::DocumentNotOpen { path } => {
-                Self::document_not_available(path)
-            }
+            WorkspaceSessionError::DocumentNotOpen { path } => Self::document_not_available(path),
             WorkspaceSessionError::DocumentAlreadyOpen { path } => {
                 Self::invalid_input(format!("document is already open: {}", path.display()))
                     .with_details(json!({ "document_path": path }))

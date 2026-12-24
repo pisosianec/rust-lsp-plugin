@@ -138,7 +138,10 @@ fn shutdown_failure_keeps_drop_cleanup_enabled() {
     let _ = session.take_event_receiver().expect("take event receiver");
 
     let error = session.shutdown().expect_err("shutdown should fail");
-    assert!(matches!(error, rust_lsp_plugin::lsp_client::SessionError::Disconnected));
+    assert!(matches!(
+        error,
+        rust_lsp_plugin::lsp_client::SessionError::Disconnected
+    ));
 }
 
 #[test]

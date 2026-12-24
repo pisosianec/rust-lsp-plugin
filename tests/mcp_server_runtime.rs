@@ -94,11 +94,11 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
         "rebuild_proc_macros",
     ];
     expected.sort_unstable();
-    assert_eq!(
-        tool_names,
-        expected
+    assert_eq!(tool_names, expected);
+    assert!(
+        child.try_wait()?.is_none(),
+        "server exited before stdio closed"
     );
-    assert!(child.try_wait()?.is_none(), "server exited before stdio closed");
 
     drop(stdin);
     wait_for_exit(&mut child, Duration::from_secs(2))?;

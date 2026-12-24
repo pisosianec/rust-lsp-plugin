@@ -917,17 +917,13 @@ impl RustAnalyzerMcpServer {
         let document_path = params.document_path;
         let text = params.text;
         let result = self
-            .with_workspace_session_blocking(
-                workspace_root,
-                "replace_document",
-                move |session| {
-                    let tracked = session.replace_document(&document_path, text)?;
-                    Ok(ChangeDocumentSummary {
-                        document_path: tracked.path.clone(),
-                        version: tracked.version(),
-                    })
-                },
-            )
+            .with_workspace_session_blocking(workspace_root, "replace_document", move |session| {
+                let tracked = session.replace_document(&document_path, text)?;
+                Ok(ChangeDocumentSummary {
+                    document_path: tracked.path.clone(),
+                    version: tracked.version(),
+                })
+            })
             .await?;
 
         Ok(Json(MutatingToolResult {
@@ -957,20 +953,20 @@ impl RustAnalyzerMcpServer {
         let document_path = params.document_path;
         let result = self
             .with_workspace_session_blocking(workspace_root, "close_document", move |session| {
-            match session.close_document(&document_path) {
-                Ok(tracked) => Ok(CloseDocumentSummary {
-                    document_path: tracked.path,
-                    already_closed: false,
-                }),
-                Err(WorkspaceSessionError::DocumentNotOpen { path }) => {
-                    Ok(CloseDocumentSummary {
-                        document_path: path,
-                        already_closed: true,
-                    })
+                match session.close_document(&document_path) {
+                    Ok(tracked) => Ok(CloseDocumentSummary {
+                        document_path: tracked.path,
+                        already_closed: false,
+                    }),
+                    Err(WorkspaceSessionError::DocumentNotOpen { path }) => {
+                        Ok(CloseDocumentSummary {
+                            document_path: path,
+                            already_closed: true,
+                        })
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
-            }
-        })
+            })
             .await?;
 
         Ok(Json(MutatingToolResult {

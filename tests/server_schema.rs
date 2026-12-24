@@ -49,10 +49,7 @@ fn representative_schema_inputs_remain_stable() {
     let analyzer_properties = &analyzer_schema_json["properties"];
     assert!(analyzer_properties.get("workspace_root").is_some());
     assert!(analyzer_properties.get("document_path").is_some());
-    assert_eq!(
-        analyzer_schema_json["required"],
-        json!(["workspace_root"])
-    );
+    assert_eq!(analyzer_schema_json["required"], json!(["workspace_root"]));
 }
 
 #[test]
@@ -114,10 +111,16 @@ fn tool_results_serialize_without_transport_envelopes() {
     assert!(read_only_json.get("jsonrpc").is_none());
     assert!(read_only_json.get("id").is_none());
     assert!(read_only_json.get("result").is_none());
-    assert_eq!(read_only_json["execution"]["progress_phase"], json!("completed"));
+    assert_eq!(
+        read_only_json["execution"]["progress_phase"],
+        json!("completed")
+    );
 
     assert!(mutating_json.get("jsonrpc").is_none());
-    assert_eq!(mutating_json["workspace_edit"]["changes"][0]["kind"], json!("text_edits"));
+    assert_eq!(
+        mutating_json["workspace_edit"]["changes"][0]["kind"],
+        json!("text_edits")
+    );
 }
 
 #[test]
@@ -155,7 +158,10 @@ fn server_error_maps_session_and_workspace_failures_into_stable_taxonomy() {
     assert_eq!(missing_document.kind, ServerErrorKind::DocumentNotAvailable);
     let error_data = missing_document.to_error_data();
     assert_eq!(error_data.code, ErrorCode::RESOURCE_NOT_FOUND);
-    assert_eq!(error_data.data.expect("details")["kind"], json!("document_not_available"));
+    assert_eq!(
+        error_data.data.expect("details")["kind"],
+        json!("document_not_available")
+    );
 }
 
 #[test]

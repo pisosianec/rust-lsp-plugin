@@ -24,15 +24,16 @@ fn resolve_rust_analyzer() -> std::ffi::OsString {
         return test_bin;
     }
 
-    if which("rust-analyzer").is_none() {
+    let binary = format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX);
+    if let Some(path) = which(&binary) {
+        path.into_os_string()
+    } else {
         eprintln!(
             "error: `rust-analyzer` not found in PATH. Install it with:\n\n  \
              rustup component add rust-analyzer\n"
         );
         std::process::exit(1);
     }
-
-    "rust-analyzer".into()
 }
 
 fn which(binary: &str) -> Option<std::path::PathBuf> {
