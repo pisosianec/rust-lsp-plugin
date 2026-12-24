@@ -25,7 +25,13 @@ Use an array such as `["test-support"]` to select individual features or
 the setting unset. It never forwards other TOML keys. Invalid input stops
 the operation before switching roots or updating the running analyzer.
 
-Both LSP initialization and configuration replies use the same selection.
+MCP sessions set `checkOnSave = false` during LSP initialization, in
+`workspace/configuration` replies and across workspace reloads. This disables
+automatic Cargo diagnostics for the session. Cargo still prepares build
+scripts and procedural macros, so a `cargo check` for compile-time dependencies
+can appear in the analyzer log. Editor settings are independent.
+
+All three paths preserve the workspace's Cargo feature selection.
 After changing or removing the file, call `reload_workspace`. Check the
 document's enabled cfgs using `analyzer_status`. With VkZ's settings,
 `workspace_symbols` should find `active_fixture` in Core and `Destination` in

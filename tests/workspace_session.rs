@@ -98,7 +98,7 @@ fn workspace_session_initializes_and_reaches_ready_state() {
                     "autoreload": true,
                     "buildScripts": { "enable": true }
                 },
-                "checkOnSave": true,
+                "checkOnSave": false,
                 "files": { "watcher": "client" },
                 "procMacro": { "enable": true }
             },

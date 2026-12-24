@@ -1289,6 +1289,7 @@ fn default_client_capabilities() -> ClientCapabilities {
 
 fn default_initialization_options() -> Value {
     json!({
+        "checkOnSave": false,
         "cargo": {
             "autoreload": true,
             "buildScripts": {
@@ -1302,23 +1303,9 @@ fn default_initialization_options() -> Value {
 }
 
 fn default_workspace_configuration() -> Value {
-    json!({
-        "rust-analyzer": {
-            "cargo": {
-                "autoreload": true,
-                "buildScripts": {
-                    "enable": true,
-                },
-            },
-            "checkOnSave": true,
-            "files": {
-                "watcher": "client",
-            },
-            "procMacro": {
-                "enable": true,
-            },
-        },
-    })
+    let mut settings = default_initialization_options();
+    settings["files"] = json!({ "watcher": "client" });
+    json!({ "rust-analyzer": settings })
 }
 
 fn configuration_response(workspace_configuration: &Value, params: Option<&Value>) -> Value {

@@ -301,6 +301,8 @@ fn main() -> io::Result<()> {
                         "result": null
                     }),
                 )?;
+                config_response = Value::Null;
+                request_configuration(&mut writer)?;
                 write_message(
                     &mut writer,
                     &json!({
@@ -569,20 +571,7 @@ fn main() -> io::Result<()> {
                 }
                 initialized_received = true;
                 record_notification(&mut writer, &mut notifications, "initialized")?;
-                write_message(
-                    &mut writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "method": "workspace/configuration",
-                        "id": "config-1",
-                        "params": {
-                            "items": [
-                                { "section": "rust-analyzer" },
-                                { "section": "rust-analyzer.procMacro" }
-                            ]
-                        }
-                    }),
-                )?;
+                request_configuration(&mut writer)?;
                 // Register the progress token via window/workDoneProgress/create
                 // so the client tracks it in registered_progress_tokens.
                 write_message(
@@ -730,6 +719,23 @@ fn main() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn request_configuration(writer: &mut impl Write) -> io::Result<()> {
+    write_message(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/configuration",
+            "id": "config-1",
+            "params": {
+                "items": [
+                    { "section": "rust-analyzer" },
+                    { "section": "rust-analyzer.procMacro" }
+                ]
+            }
+        }),
+    )
 }
 
 fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
