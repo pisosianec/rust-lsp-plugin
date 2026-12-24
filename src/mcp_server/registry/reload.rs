@@ -81,6 +81,10 @@ impl LiveSession {
             self.settings = settings;
         }
         self.session.reload_workspace()?;
+        self.wait_for_refresh("workspace reload did not finish")
+    }
+
+    pub(super) fn wait_for_refresh(&mut self, incomplete: &'static str) -> Result<(), ServerError> {
         let loaded = self
             .session
             .wait_until_loaded(self.config.workspace_loading_timeout);
@@ -88,7 +92,7 @@ impl LiveSession {
             return Err(SessionError::Disconnected.into());
         }
         if !loaded {
-            return Err(ServerError::not_ready("workspace reload did not finish"));
+            return Err(ServerError::not_ready(incomplete));
         }
         Ok(())
     }

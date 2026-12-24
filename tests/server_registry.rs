@@ -728,6 +728,33 @@ async fn document_validation_precedes_launch_and_recovery() -> Result<(), Box<dy
 }
 
 #[tokio::test]
+async fn incomplete_macro_rebuild_preserves_the_private_snapshot() -> Result<(), Box<dyn Error>> {
+    let root = create_temp_workspace("incomplete-rebuild");
+    let host = configured_server();
+    host.state().set_workspace_session_config(
+        mock_config().workspace_loading_timeout(Duration::from_millis(500)),
+    );
+    let mut client = Connection::connect(host).await;
+    let edit = json!({
+        "workspace_root": root, "document_path": root.join("lib.rs"), "text": "fn local() {}"
+    });
+    client.tool("open_document", edit.clone()).await;
+    fs::write(root.join("mock-incomplete-rebuild"), "")?;
+    let response = client
+        .call("rebuild_proc_macros", json!({ "workspace_root": root }))
+        .await;
+    assert_eq!(response["error"]["data"]["kind"], "not_ready");
+    assert_eq!(response["error"]["data"]["operation"], "rebuild_proc_macros");
+    assert_eq!(fs::read_to_string(root.join("mock-starts"))?.lines().count(), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let replaced = client.tool("replace_document", edit).await;
+    assert_eq!(replaced["data"]["version"], 1);
+    client.disconnect().await;
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_mcp_reloads_share_one_pass_per_revision() -> Result<(), Box<dyn Error>> {
     let host = configured_server();
     let root = create_temp_workspace("reload-queue");

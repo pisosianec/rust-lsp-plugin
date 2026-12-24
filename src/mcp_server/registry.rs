@@ -73,6 +73,7 @@ struct Entry {
 
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const REBUILD_PROC_MACROS: &str = "rebuild_proc_macros";
 
 struct Failure {
     config: Arc<WorkspaceSessionConfig>,
@@ -231,6 +232,7 @@ struct LiveSession {
 pub(super) enum Operation {
     Workspace(&'static str),
     Reload,
+    RebuildProcMacros,
     Open,
     Close,
     Document(&'static str, PathBuf),
@@ -246,6 +248,7 @@ impl Operation {
     fn name(&self) -> &'static str {
         match self {
             Self::Reload => RELOAD_WORKSPACE,
+            Self::RebuildProcMacros => REBUILD_PROC_MACROS,
             Self::Open => "open_document",
             Self::Close => "close_document",
             Self::Workspace(name) | Self::Document(name, _) => name,
@@ -255,7 +258,10 @@ impl Operation {
     // Decide after acquiring this client's queue, so a preceding open or close
     // takes effect even for queries targeting a different file.
     fn uses_saved(&self, view: &Entry) -> bool {
-        matches!(self, Self::Workspace(_) | Self::Reload) && !view.has_documents()
+        matches!(
+            self,
+            Self::Workspace(_) | Self::Reload | Self::RebuildProcMacros
+        ) && !view.has_documents()
     }
 }
 
@@ -471,6 +477,7 @@ impl ServerState {
         let request = match operation {
             "open_document" => Operation::Open,
             RELOAD_WORKSPACE => Operation::Reload,
+            REBUILD_PROC_MACROS => Operation::RebuildProcMacros,
             _ => Operation::Workspace(operation),
         };
         let reservation = self.reserve(root.as_ref(), self.config()?, Instant::now())?;
@@ -686,13 +693,21 @@ impl ServerState {
         if reload {
             self.reload(reservation, entry, update)?;
         } else if let Some(live) = &mut entry.live
-            && (!matches!(request, Operation::Workspace(_))
-                || request.name() == "rebuild_proc_macros")
+            && !matches!(request, Operation::Workspace(_))
         {
             // Never share across document mutations or other refresh operations.
             live.last_reload = None;
         }
         let result = entry.dispatch(f);
+        // The LSP response only acknowledges the request. Wait on the
+        // admitted session's configuration before reporting MCP success.
+        if matches!(request, Operation::RebuildProcMacros)
+            && result.is_ok()
+            && let Some(live) = &mut entry.live
+            && let Err(error) = live.wait_for_refresh("proc-macro rebuild did not finish")
+        {
+            return Err(entry.failed(reservation, error));
+        }
         if entry.live.as_ref().is_some_and(|live| !live.healthy())
             || result.as_ref().is_err_and(transport_lost)
         {

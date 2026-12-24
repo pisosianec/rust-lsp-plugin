@@ -323,7 +323,7 @@ fn mcp_server_exercises_stateful_tool_flows() -> Result<(), Box<dyn Error>> {
     )?;
     next_id += 1;
     assert!(
-        reload_result.get("isError").is_none() || reload_result["isError"] == json!(false),
+        reload_result["structuredContent"].is_object(),
         "reload_workspace should succeed"
     );
 
@@ -337,7 +337,7 @@ fn mcp_server_exercises_stateful_tool_flows() -> Result<(), Box<dyn Error>> {
     )?;
     let _ = next_id;
     assert!(
-        rebuild_result.get("isError").is_none() || rebuild_result["isError"] == json!(false),
+        rebuild_result["structuredContent"].is_object(),
         "rebuild_proc_macros should succeed"
     );
 

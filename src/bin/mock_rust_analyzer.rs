@@ -486,6 +486,11 @@ fn main() -> io::Result<()> {
                         }
                     }),
                 )?;
+                if std::env::var_os("MOCK_REGISTRY").is_some()
+                    && Path::new("mock-incomplete-rebuild").exists()
+                {
+                    continue;
+                }
                 write_message(
                     &mut writer,
                     &json!({

@@ -212,8 +212,11 @@ This updates the running session without closing open documents. A request
 that detects different Cargo settings on a compatible warm session returns
 `not_ready` with guidance to reload. Invalid settings leave the previous
 session intact. Ordinary navigation sends no reload or macro rebuild.
-Only `rebuild_proc_macros` requests the latter. Check the
-document's enabled cfgs using `analyzer_status`. With VkZ's settings,
+Only `rebuild_proc_macros` requests the latter. Both explicit operations
+check loading progress and session health before reporting success. If a
+rebuild disconnects or stays in progress past the loading timeout, the
+next eligible request can recover any tracked private documents.
+Check the document's enabled cfgs using `analyzer_status`. With VkZ's settings,
 `workspace_symbols` should find `active_fixture` in Core and `Destination` in
 `WindowsCli/src/music/recording.rs`. The analyzer still uses the active
 target. Check mutually exclusive branches in separate configurations.
