@@ -308,6 +308,39 @@ fn idle_sweep_releases_only_the_saved_tree_while_stdio_remains_connected() {
 }
 
 #[test]
+fn inherited_pipes_do_not_hide_analyzer_exit_during_a_private_request() {
+    let owner = owner();
+    let root = create_temp_workspace("inherited-pipes");
+    let file = root.join("lib.rs");
+    fs::write(&file, "").unwrap();
+    fs::write(root.join("mock-inherit-pipes"), "").unwrap();
+    let mut chat = Chat::initialize(connect(&owner.0, true));
+    let edit = json!({ "workspace_root": root, "document_path": file, "text": "fn a() {}" });
+    assert_eq!(chat.tool("open_document", edit.clone())["version"], 0);
+    let analyzer = observe(&root, "mock-starts");
+    let worker = observe(&root, "mock-worker");
+    fs::write(root.join("mock-exit-on-request"), "").unwrap();
+    write_message(&mut chat.input, &json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {
+            "name": "workspace_symbols", "arguments": { "workspace_root": root, "query": "a" }
+        }
+    })).unwrap();
+    assert_eq!(wait(&analyzer, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    assert_eq!(wait(&worker, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    let reply = read_message(&mut chat.output).unwrap().unwrap();
+    assert_eq!(reply["id"], 3);
+    assert!(reply["error"].is_object());
+    assert_eq!(fs::read_to_string(root.join("mock-starts")).unwrap().lines().count(), 1);
+    fs::remove_file(root.join("mock-exit-on-request")).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(chat.tool("replace_document", edit)["version"], 1);
+    chat.close();
+    drop(owner);
+    remove_temp_workspace(&root);
+}
+
+#[test]
 fn independent_stdio_launches_share_saved_work_and_keep_private_views_separate() {
     let mut owner = owner();
     let root = create_temp_workspace("ipc");

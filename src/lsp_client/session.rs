@@ -285,7 +285,20 @@ pub struct Session {
 
 impl Session {
     pub(crate) fn is_terminated(&self) -> bool {
-        self.terminated.load(Ordering::SeqCst) || self.stopping()
+        if self.terminated.load(Ordering::SeqCst) || self.stopping() {
+            return true;
+        }
+        // A descendant can keep both pipes open after the supervised process
+        // exits. Check the original child without blocking an eviction sweep.
+        #[cfg(windows)]
+        if self.host_shutdown.is_some()
+            && let Ok(mut child) = self.child.try_lock()
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            self.terminated.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
     }
 
     fn stopping(&self) -> bool {
@@ -316,6 +329,10 @@ impl Session {
                 HOST_CANCEL_INTERVAL.min(limit.saturating_sub(start.elapsed()))
             });
             match rx.recv_timeout(slice) {
+                // Give an already delivered response priority over process exit.
+                Err(RecvTimeoutError::Timeout) if self.is_terminated() => {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
                 Err(RecvTimeoutError::Timeout) if timeout.is_none_or(|t| start.elapsed() < t) => {}
                 result => return result,
             }

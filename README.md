@@ -147,8 +147,10 @@ Each supervised analyzer also has its own
 The daemon creates the child suspended and assigns it before
 [resuming its primary thread](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-resumethread)
 (Rust 1.100 or later on Windows). Failure to contain that child fails its
-launch. Eviction and recovery close only the affected subtree before joining
-pipe readers. The outer job still covers all trees on owner or daemon exit.
+launch. Health checks, active waits and idle sweeps check the original
+child handle for exit even if descendants hold its pipes open. Eviction
+and recovery close only the affected subtree before joining pipe readers.
+The outer job still covers all trees on owner or daemon exit.
 
 The process main thread waits on the owner and runtime thread independently
 of MCP and LSP. Owner exit stops admission and cancels active waits. Ready
@@ -241,8 +243,8 @@ only that call and does not retire a shared analyzer. Edits check the exact
 buffer before attempting recovery, even when other documents are open.
 Locations returned by the server can be passed directly to another tool,
 including drive paths and UNC shares. For example, pass a definition's
-`document_path` and
-`range.start` to `references`. Macro expansions can yield multiple targets.
+`document_path` and `range.start` to `references`. Macro expansions can yield
+multiple targets.
 Use `hover` on the identifier and check a call outside the enclosing macro
 before choosing a declaration.
 

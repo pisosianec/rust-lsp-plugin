@@ -21,13 +21,15 @@ fn registry_startup() -> io::Result<bool> {
     if std::env::var_os("MOCK_DAEMON_TREE").is_some() {
         use std::process::{Command, Stdio};
 
-        // This worker deliberately outlives its parent and holds no LSP pipes.
-        // It exits on its own even if the process containment test fails.
+        // One fixture keeps all LSP pipes open across a direct child exit.
+        // The worker exits on its own even if process containment fails.
+        let inherit = Path::new("mock-inherit-pipes").exists();
+        let pipe = || if inherit { Stdio::inherit() } else { Stdio::null() };
         let worker = Command::new(std::env::current_exe()?)
             .arg("--mock-worker")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdin(pipe())
+            .stdout(pipe())
+            .stderr(pipe())
             .spawn()?;
         fs::write("mock-worker", worker.id().to_string())?;
         thread::spawn(move || {
@@ -309,6 +311,11 @@ fn main() -> io::Result<()> {
                 )?;
             }
             (Some("workspace/symbol"), Some(id)) => {
+                if std::env::var_os("MOCK_DAEMON_TREE").is_some()
+                    && Path::new("mock-exit-on-request").exists()
+                {
+                    break;
+                }
                 if std::env::var_os("MOCK_DAEMON_TREE").is_some()
                     && Path::new("mock-hold-request").exists()
                 {
