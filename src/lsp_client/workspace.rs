@@ -1297,9 +1297,6 @@ fn default_client_capabilities() -> ClientCapabilities {
         "workspace": {
             "applyEdit": true,
             "configuration": true,
-            "didChangeWatchedFiles": {
-                "dynamicRegistration": true,
-            },
             "workspaceEdit": {
                 "resourceOperations": ["create", "rename", "delete"],
             },
@@ -1350,6 +1347,9 @@ fn default_client_capabilities() -> ClientCapabilities {
 fn default_initialization_options() -> Value {
     json!({
         "checkOnSave": false,
+        // There is no client-side event source or dynamic watcher registration.
+        // Let each analyzer watch its project roots and arbitrate open buffers.
+        "files": { "watcher": "server" },
         "cargo": {
             "autoreload": true,
             "buildScripts": {
@@ -1363,9 +1363,7 @@ fn default_initialization_options() -> Value {
 }
 
 fn default_workspace_configuration() -> Value {
-    let mut settings = default_initialization_options();
-    settings["files"] = json!({ "watcher": "client" });
-    json!({ "rust-analyzer": settings })
+    json!({ "rust-analyzer": default_initialization_options() })
 }
 
 fn configuration_response(workspace_configuration: &Value, params: Option<&Value>) -> Value {

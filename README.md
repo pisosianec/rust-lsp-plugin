@@ -66,6 +66,12 @@ automatic Cargo diagnostics for the session. Cargo still prepares build
 scripts and procedural macros, so a `cargo check` for compile-time dependencies
 can appear in the analyzer log. Editor settings are independent.
 
+Each analyzer watches its own project roots with `files.watcher = "server"`.
+The MCP adapter has no file event source. It does not register client
+watchers, scan build outputs, or request a reload on ordinary source writes.
+External changes are asynchronous. For editable workspace sources, an open
+LSP document takes precedence over disk until it is closed.
+
 All three paths use the same validated features and profile. Feature order
 and duplicates do not affect compatibility. After changing or removing
 either setting or the file, call `reload_workspace`. This updates the running

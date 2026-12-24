@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn assert_analysis_settings(options: &Value) {
     assert_eq!(options["checkOnSave"], false);
+    assert_eq!(options["files"]["watcher"], "server");
     assert_eq!(options["cargo"]["autoreload"], true);
     assert_eq!(options["cargo"]["buildScripts"]["enable"], true);
     assert_eq!(options["procMacro"]["enable"], true);
@@ -31,7 +32,6 @@ fn reloaded_settings(state: &Value, expected_changes: usize) -> &Value {
     assert_eq!(changes.len(), expected_changes);
     let settings = &changes.last().unwrap()["settings"]["rust-analyzer"];
     assert_analysis_settings(settings);
-    assert_eq!(settings["files"]["watcher"], "client");
     assert_eq!(&state["config_response"][0], settings);
     settings
 }

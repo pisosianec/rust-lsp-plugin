@@ -69,6 +69,15 @@ fn workspace_session_initializes_and_reaches_ready_state() {
         .request("state", json!(null))
         .expect("state request");
     assert_eq!(state["initialized_received"], json!(true));
+    assert!(
+        state["initialize_params"]["capabilities"]["workspace"]
+            .get("didChangeWatchedFiles")
+            .is_none()
+    );
+    assert_eq!(
+        state["initialize_params"]["initializationOptions"]["files"]["watcher"],
+        "server"
+    );
     assert_eq!(
         state["initialize_params"]["capabilities"]["general"]["positionEncodings"],
         json!(["utf-8", "utf-16", "utf-32"])
@@ -99,7 +108,7 @@ fn workspace_session_initializes_and_reaches_ready_state() {
                     "buildScripts": { "enable": true }
                 },
                 "checkOnSave": false,
-                "files": { "watcher": "client" },
+                "files": { "watcher": "server" },
                 "procMacro": { "enable": true }
             },
             { "enable": true }
