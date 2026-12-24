@@ -7,14 +7,19 @@ mod daemon;
 
 fn main() -> ServerResult<()> {
     #[cfg(windows)]
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(|s| s.to_str())
-    {
-        Some("--daemon") => return daemon::launch(),
+    match std::env::args_os().nth(1).as_deref() {
+        Some(flag) if flag == "--standalone" => return standalone(),
+        Some(flag) if flag == "--pipe-host" => return daemon::host_process(),
         #[cfg(feature = "e2e-test")]
-        Some("--test-daemon") => return daemon::fixture(),
+        Some(flag) if flag == "--test-daemon" => return daemon::fixture(true),
+        #[cfg(feature = "e2e-test")]
+        Some(flag) if flag == "--test-client" => return daemon::fixture(false),
+        flag if (flag.is_none() || flag.is_some_and(|arg| arg == "--daemon"))
+            && std::env::var_os("__RUST_LSP_PLUGIN_TEST_BIN").is_none() =>
+        {
+            return daemon::launch();
+        }
+        // Unknown launch modes and ordinary mock-based stdio tests stay local.
         _ => {}
     }
     standalone()

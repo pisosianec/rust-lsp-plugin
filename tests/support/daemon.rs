@@ -42,20 +42,32 @@ fn birth(owner: &Child) -> u64 {
     (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
 }
 
+fn command(mode: &str, owner: &Child, created: u64) -> Command {
+    let mut command = Command::new(SERVER);
+    command
+        .arg(mode)
+        .arg(owner.id().to_string())
+        .arg(created.to_string())
+        .env("__RUST_LSP_PLUGIN_TEST_BIN", MOCK)
+        .env("MOCK_REGISTRY", "1")
+        .env("MOCK_VIEWS", "1")
+        .env("MOCK_DAEMON_TREE", "1");
+    command
+}
+
 fn launch(owner: &Child, created: u64) -> Disposable {
-    Disposable(
-        Command::new(SERVER)
-            .arg("--test-daemon")
-            .arg(owner.id().to_string())
-            .arg(created.to_string())
-            .env("__RUST_LSP_PLUGIN_TEST_BIN", MOCK)
-            .env("MOCK_REGISTRY", "1")
-            .env("MOCK_DAEMON_TREE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    )
+    let mut daemon = command("--test-daemon", owner, created);
+    daemon.stdin(Stdio::null()).stdout(Stdio::null());
+    Disposable(daemon.spawn().unwrap())
+}
+
+fn connect(owner: &Child, start: bool) -> Disposable {
+    let mut client = command("--test-client", owner, birth(owner));
+    if !start {
+        client.arg("--attach-only");
+    }
+    client.stdin(Stdio::piped()).stdout(Stdio::piped());
+    Disposable(client.spawn().unwrap())
 }
 
 fn observe(root: &Path, marker: &str) -> OwnedHandle {
@@ -79,6 +91,7 @@ fn wait(process: &impl AsRawHandle, millis: u32) -> u32 {
 }
 
 struct Tree {
+    client: Disposable,
     daemon: Disposable,
     owner: Disposable,
     analyzer: OwnedHandle,
@@ -89,20 +102,31 @@ struct Tree {
 impl Tree {
     fn start(gate: Option<&str>) -> Self {
         let owner = owner();
-        let mut daemon = launch(&owner.0, birth(&owner.0));
+        let daemon = launch(&owner.0, birth(&owner.0));
+        let mut client = connect(&owner.0, false);
         let root = create_temp_workspace("owner");
         if let Some(gate) = gate {
             fs::write(root.join(gate), "").unwrap();
         }
-        let request = json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {
+        let params = if gate == Some("mock-hold") {
+            let file = root.join("lib.rs");
+            fs::write(&file, "").unwrap();
+            json!({
+                "name": "open_document",
+                "arguments": { "workspace_root": root, "document_path": file, "text": "fn a() {}" }
+            })
+        } else {
+            json!({
                 "name": "workspace_symbols",
                 "arguments": { "workspace_root": root, "query": "alpha" }
-            }
+            })
+        };
+        let request = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": params
         });
-        let mut input = daemon.0.stdin.take().unwrap();
-        let mut output = BufReader::new(daemon.0.stdout.take().unwrap());
+        let mut input = client.0.stdin.take().unwrap();
+        let mut output = BufReader::new(client.0.stdout.take().unwrap());
         let idle = gate.is_none();
         let (sent, ready) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -117,8 +141,9 @@ impl Tree {
         let input = ready.recv_timeout(Duration::from_secs(10)).unwrap();
         if idle {
             drop(input);
+            wait_for_exit(&mut client.0, Duration::from_secs(3)).unwrap();
         } else {
-            daemon.0.stdin = Some(input);
+            client.0.stdin = Some(input);
         }
         let analyzer = observe(&root, "mock-starts");
         let worker = observe(&root, "mock-worker");
@@ -130,6 +155,7 @@ impl Tree {
             }
         }
         let tree = Self {
+            client,
             daemon,
             owner,
             analyzer,
@@ -149,8 +175,13 @@ impl Tree {
 
     fn assert_released(&self) {
         assert_eq!(wait(&self.daemon.0, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+        // Even with stdin still held open, a broken daemon connection must
+        // end the frontend. It must not retry the interrupted request.
+        assert_eq!(wait(&self.client.0, EXIT_LIMIT_MS), WAIT_OBJECT_0);
         assert_eq!(wait(&self.analyzer, EXIT_LIMIT_MS), WAIT_OBJECT_0);
         assert_eq!(wait(&self.worker, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+        let starts = fs::read_to_string(self.root.join("mock-starts")).unwrap();
+        assert_eq!(starts.lines().count(), 1);
     }
 }
 
@@ -200,4 +231,134 @@ fn stale_identity_or_exit_before_binding_never_starts_a_host() {
     assert_eq!(wait(&owner.0, EXIT_LIMIT_MS), WAIT_OBJECT_0);
     let late = launch(&owner.0, created);
     assert_eq!(wait(&late.0, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+}
+
+struct Chat {
+    child: Disposable,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Chat {
+    fn initialize(mut child: Disposable) -> Self {
+        let mut input = child.0.stdin.take().unwrap();
+        let mut output = BufReader::new(child.0.stdout.take().unwrap());
+        initialize_server(&mut input, &mut output).unwrap();
+        Self { child, input, output }
+    }
+
+    fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        let result = call_tool(&mut self.input, &mut self.output, 2, name, arguments).unwrap();
+        result["structuredContent"]["data"].clone()
+    }
+
+    fn analyzer(&mut self, root: &Path) -> String {
+        let data = self.tool("analyzer_status", json!({ "workspace_root": root }));
+        data["status"].as_str().unwrap().to_owned()
+    }
+
+    fn close(mut self) {
+        drop(self.input);
+        wait_for_exit(&mut self.child.0, Duration::from_secs(3)).unwrap();
+    }
+}
+
+#[test]
+fn independent_stdio_launches_share_saved_work_and_keep_private_views_separate() {
+    let mut owner = owner();
+    let root = create_temp_workspace("ipc");
+    let file = root.join("lib.rs");
+    fs::write(&file, "fn saved() {}").unwrap();
+    // Start both frontends before either initialize exchange completes.
+    let first = connect(&owner.0, true);
+    let second = connect(&owner.0, true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let workspace = root.clone();
+    thread::spawn(move || {
+        let mut a = Chat::initialize(first);
+        let mut b = Chat::initialize(second);
+        let saved = a.analyzer(&workspace);
+        assert_eq!(b.analyzer(&workspace), saved);
+        let edit = |text: &str| json!({
+            "workspace_root": workspace, "document_path": file, "text": text
+        });
+        assert_eq!(a.tool("open_document", edit("fn a() {}"))["version"], 0);
+        assert_eq!(a.tool("replace_document", edit("fn aa() {}"))["version"], 1);
+        let private = a.analyzer(&workspace);
+        assert_ne!(private, saved);
+        assert_eq!(b.analyzer(&workspace), saved);
+        assert_eq!(b.tool("open_document", edit("fn b() {}"))["version"], 0);
+        let other = b.analyzer(&workspace);
+        assert_ne!(other, private);
+        assert_ne!(other, saved);
+        a.child.0.kill().unwrap();
+        assert_eq!(wait(&a.child.0, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+        assert_eq!(b.analyzer(&workspace), other);
+        b.close();
+        tx.send(saved).unwrap();
+    });
+    let saved = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    // Same token and owner, incompatible inherited analyzer environment.
+    let mut incompatible = command("--test-client", &owner.0, birth(&owner.0));
+    incompatible
+        .arg("--attach-only")
+        .env("MOCK_VIEWS", "different")
+        .stdin(Stdio::piped());
+    let mut rejected = Disposable(incompatible.spawn().unwrap());
+    assert_eq!(wait(&rejected.0, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    assert!(!rejected.0.wait().unwrap().success());
+    // Attach only, so an accidental daemon exit cannot be hidden by a restart.
+    let third = connect(&owner.0, false);
+    let workspace = root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut c = Chat::initialize(third);
+        assert_eq!(c.analyzer(&workspace), saved);
+        c.close();
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    drop(owner.0.stdin.take());
+    assert_eq!(wait(&owner.0, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    remove_temp_workspace(&root);
+}
+
+#[test]
+fn cancellation_of_the_same_request_id_is_local_to_one_pipe() {
+    let mut owner = owner();
+    let root = create_temp_workspace("pipe-cancel");
+    fs::write(root.join("mock-hold"), "").unwrap();
+    let first = connect(&owner.0, true);
+    let second = connect(&owner.0, true);
+    let workspace = root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut a = Chat::initialize(first);
+        let mut b = Chat::initialize(second);
+        let query = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "analyzer_status", "arguments": { "workspace_root": workspace } }
+        });
+        write_message(&mut a.input, &query).unwrap();
+        let analyzer = observe(&workspace, "mock-starts");
+        write_message(&mut b.input, &query).unwrap();
+        write_message(&mut a.input, &json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 2 }
+        })).unwrap();
+        let cancelled = read_message(&mut a.output).unwrap().unwrap();
+        assert_eq!(cancelled["id"], 2);
+        assert_eq!(cancelled["error"]["code"], -32800);
+        fs::remove_file(workspace.join("mock-hold")).unwrap();
+        let reply = read_message(&mut b.output).unwrap().unwrap();
+        assert_eq!(reply["id"], 2);
+        assert!(reply["result"]["structuredContent"]["data"]["status"].is_string());
+        assert_eq!(fs::read_to_string(workspace.join("mock-starts")).unwrap().lines().count(), 1);
+        a.close();
+        b.close();
+        tx.send(analyzer).unwrap();
+    });
+    let analyzer = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(owner.0.stdin.take());
+    assert_eq!(wait(&analyzer, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    remove_temp_workspace(&root);
 }

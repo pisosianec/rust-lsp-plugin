@@ -22,8 +22,8 @@ already dispatched can finish after cancellation.
 Use `new_client()` for each additional transport and `serve_connection`
 to bind its lifetime. Copies of `state()` refer to the same connection.
 Client identity is internal and independent of request IDs, MCP client
-metadata and the host's access policy. The default stdio executable serves
-one connection per process. Separate processes have separate registries.
+metadata and the host's access policy. Standalone processes have separate
+registries. Compatible Windows frontends can use the same daemon.
 
 Use `open_document` for in-memory text. The first open starts a private
 analyzer for that connection and root. All tools on that root, including
@@ -57,11 +57,11 @@ requires neither a working analyzer nor valid Cargo settings.
 
 ## Windows daemon lifetime
 
-The internal `--daemon` mode keeps a registry alive until its Codex Desktop
-owner exits. It accepts one initial stdio connection. Closing that connection
-releases private views and leaves saved analysis available in the host.
-Shared IPC and reconnection are still pending. Keep using the default command
-for ordinary stdio installations.
+The default command and `--daemon` serve one stdio client per launch. On
+Windows they try a local named pipe before reading stdin. Pass `--standalone`
+to bypass discovery and IPC for that launch. Other platforms run standalone.
+The last chat can disconnect and a new chat can use the same saved sessions
+while the owner lives. There is no idle eviction yet.
 
 Discovery walks the launch ancestry through wrappers, checking the Windows
 session, process creation order and liveness on open handles. It recognizes
@@ -71,6 +71,40 @@ with the same basename cannot identify the desktop owner. The host retains
 the verified process handle with query and synchronization rights. A missing
 or ambiguous chain, an unsupported installation or unavailable process
 containment leaves this launch in standalone stdio mode.
+
+A short-lived local mutex coordinates startup. The launcher rechecks the
+pipe after winning and starts the same executable with internal `--pipe-host`,
+[no inherited handles](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+and [no console window](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags).
+The host discovers the desktop owner independently while the launcher waits.
+It requires the first pipe instance, keeps a listener open between connections
+and rejects remote clients. The mutex and pipe have protected
+[access lists](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+granting access to the logon SID.
+
+Both ends check the OS-reported peer PID, live process image, Windows session,
+user, logon and primary token context, including groups, privileges, elevation
+and integrity. Restricted and AppContainer tokens are unsupported. The host
+checks the client's desktop ancestor on each connection. A fixed handshake
+checks IPC version 1, owner PID and creation FILETIME, and a digest of the
+scope, analyzer path and inherited environment. Even a difference in a custom
+build-script variable prevents reuse. No environment values enter object
+names or logs. The host acknowledges only after containment and binding.
+
+Every accepted client has its own rmcp service, request IDs, cancellation,
+progress and private documents. Only newline-delimited MCP reaches stdout.
+Failure before the handshake completes allows standalone fallback. Once
+forwarding starts, interruption ends this connection. There is no automatic
+reconnect or replay, including when the outcome of an edit is unknown.
+Initialize a fresh client and explicitly open any current unsaved text.
+
+The host admits 16 connections including handshakes. Each has up to 16 pending
+requests (16 MiB combined input), 16 queued replies or notifications and an
+8 MiB line limit including newline. Startup has a 5 s budget including a 2 s
+handshake. MCP initialization has 30 s, partial frames and writes 15 s, and
+pending requests 180 s. Overflow, incomplete frames, duplicate outstanding
+IDs and timeouts close the affected connection. An initialized idle chat has
+no request deadline.
 
 Before launching any analyzer the daemon joins a private unnamed Windows
 [job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
@@ -88,11 +122,14 @@ in total before terminating the private job, including the daemon. A daemon
 crash closes the job handle even when Rust destructors cannot run.
 
 The Windows fixtures in `tests/support/daemon.rs` use the `e2e-test` feature.
-Only that build accepts `--test-daemon <pid> <creation-filetime>` for the
-sibling mock executable. Closing the fixture owner's stdin signals normal
-exit. Forced exits use only child handles created by the harness. Invalid
-fixture identities never trigger desktop discovery. Keep real Codex exit
-checks separate from these fixtures.
+Only that build accepts `--test-client <pid> <creation-filetime>` for a sibling
+mock owner. Start several such stdio clients with the same mock environment
+to exercise on-demand startup. To keep a child handle for a daemon crash,
+launch `--test-daemon <pid> <creation-filetime>` directly and append
+`--attach-only` to the test clients. Fixture clients fail closed on connection
+failure. Closing the fixture owner's stdin signals normal exit. Forced exits
+use only child handles created by the harness. Invalid fixture identities
+never trigger desktop discovery. Keep real Codex exit checks separate.
 
 ## Workspace Cargo settings
 

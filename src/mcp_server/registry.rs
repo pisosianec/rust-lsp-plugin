@@ -240,8 +240,22 @@ impl ServerState {
     /// Stop admission and release private analyzers. Already dispatched work
     /// owns its queue until completion and cannot reattach a retired view.
     pub fn disconnect(&self) {
-        let retired = self.registry().clients.remove(&self.client);
-        drop(retired);
+        let (retired, supervised) = {
+            let mut registry = self.registry();
+            (
+                registry.clients.remove(&self.client),
+                registry.shutdown.is_some(),
+            )
+        };
+        // Detach synchronously, but never join a private analyzer's reader
+        // threads on the daemon's shared pipe driver.
+        if supervised
+            && let Some(client) = retired
+            && client.views.values().any(|view| view.pinned.is_some())
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(client));
+        }
     }
 
     /// A different access policy invalidates all buffers. Within one policy a

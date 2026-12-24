@@ -30,11 +30,11 @@ pub(super) struct Identity {
 pub(super) struct Owner {
     pub identity: Identity,
     pub handle: OwnedHandle,
-    session: u32,
+    pub session: u32,
 }
 
 impl Owner {
-    fn open(pid: u32) -> Option<Self> {
+    pub fn open(pid: u32) -> Option<Self> {
         // No control over the owner, including in the fixture.
         let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         let raw = unsafe { OpenProcess(access, 0, pid) };
@@ -70,7 +70,7 @@ impl Owner {
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
 
-    fn image(&self) -> Option<PathBuf> {
+    pub fn image(&self) -> Option<PathBuf> {
         let mut path = vec![0u16; 32768];
         let mut len = path.len() as u32;
         // SAFETY: len is the writable capacity in UTF-16 code units.
@@ -101,8 +101,15 @@ impl Owner {
     }
 
     pub fn discover() -> Option<Self> {
+        Self::open(std::process::id())?.desktop_ancestor()
+    }
+
+    pub fn desktop_ancestor(&self) -> Option<Self> {
         let parents = snapshot()?;
-        let mut child = Self::open(std::process::id())?;
+        let mut child = Self::open(self.identity.pid)?;
+        if child.identity != self.identity {
+            return None;
+        }
         let mut found = false;
         for _ in 0..MAX_ANCESTORS {
             let pid = parents.get(&child.identity.pid)?.parent;
