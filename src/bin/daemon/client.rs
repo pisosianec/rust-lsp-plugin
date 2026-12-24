@@ -26,7 +26,13 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(25);
 pub(super) fn run(scope: Scope, start: bool) -> Option<ServerResult<()>> {
     let runtime = Builder::new_current_thread().enable_all().build().ok()?;
     let result = runtime.block_on(async {
-        let pipe = timeout(START_LIMIT, connect(&scope, start)).await.ok()??;
+        let pipe = match timeout(START_LIMIT, connect(&scope, start)).await {
+            Ok(pipe) => pipe?,
+            Err(_) => {
+                eprintln!("Rust MCP startup timed out before forwarding.");
+                return None;
+            }
+        };
         // Even an immediate disconnect here can have an unknown outcome.
         Some(transport::relay(pipe).await.map_err(Into::into))
     });

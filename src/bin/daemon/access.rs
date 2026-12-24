@@ -12,10 +12,10 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, IsTokenRestricted, PSID, SECURITY_ATTRIBUTES,
-    TOKEN_GROUPS_AND_PRIVILEGES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER, TokenElevationType, TokenGroupsAndPrivileges, TokenIntegrityLevel,
-    TokenIsAppContainer, TokenMandatoryPolicy, TokenSessionId, TokenUIAccess, TokenUser,
-    TokenVirtualizationEnabled,
+    TOKEN_ELEVATION, TOKEN_GROUPS_AND_PRIVILEGES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenElevationType, TokenGroupsAndPrivileges,
+    TokenIntegrityLevel, TokenIsAppContainer, TokenMandatoryPolicy, TokenSessionId, TokenUIAccess,
+    TokenUser, TokenVirtualizationEnabled,
 };
 use windows_sys::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
@@ -25,6 +25,7 @@ pub(super) struct Access {
     user: String,
     logon: String,
     session: u32,
+    pub can_activate: bool,
     pub digest: [u8; 32],
 }
 
@@ -59,6 +60,7 @@ impl Access {
 
         let mut hash = Sha256::new();
         let mut logon = None;
+        let can_activate;
         // SAFETY: all pointers below are from successful GetTokenInformation
         // calls. The kernel returns the arrays and SIDs within the same buffer.
         let user = unsafe {
@@ -71,14 +73,16 @@ impl Access {
             let user = sid_string((*query(TokenUser)?.cast::<TOKEN_USER>()).User.Sid)?;
             hash.update(user.as_bytes());
             hash.update(process.session.to_le_bytes());
-            for class in [
-                TokenElevationType,
-                TokenMandatoryPolicy,
-                TokenUIAccess,
-                TokenVirtualizationEnabled,
-            ] {
+            // Per-user COM runs under the caller. Never offer a privileged
+            // identity to the registered local server.
+            let elevated = (*query(TokenElevation)?.cast::<TOKEN_ELEVATION>()).TokenIsElevated;
+            let ui_access = *query(TokenUIAccess)?.cast::<u32>();
+            can_activate = process.session != 0 && elevated == 0 && ui_access == 0;
+            for class in [TokenElevationType, TokenMandatoryPolicy] {
                 hash.update((*query(class)?.cast::<u32>()).to_le_bytes());
             }
+            hash.update(ui_access.to_le_bytes());
+            hash.update((*query(TokenVirtualizationEnabled)?.cast::<u32>()).to_le_bytes());
             let integrity = &*query(TokenIntegrityLevel)?.cast::<TOKEN_MANDATORY_LABEL>();
             hash_sid(&mut hash, integrity.Label.Sid);
             let info = &*query(TokenGroupsAndPrivileges)?.cast::<TOKEN_GROUPS_AND_PRIVILEGES>();
@@ -110,6 +114,7 @@ impl Access {
             user,
             logon: logon?,
             session: process.session,
+            can_activate,
             digest: hash.finalize().into(),
         })
     }

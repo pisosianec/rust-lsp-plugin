@@ -30,18 +30,38 @@ pub(super) async fn start(scope: &Scope) -> Option<(OwnedHandle, NamedPipeClient
     }
     // COM activation can block beyond the frontend's deadline. Only the
     // asynchronous side can connect to the host and complete activation.
-    let Some(pid) = tokio::task::spawn_blocking(com::request).await.ok()? else {
-        eprintln!("Rust MCP desktop activation unavailable. Check the per-user COM registration.");
-        return None;
+    let allowed = scope.access.can_activate;
+    let pid = match tokio::task::spawn_blocking(move || com::request(allowed)).await {
+        Ok(Ok(pid)) => pid,
+        Ok(Err(error)) => {
+            eprintln!("Rust MCP desktop activation failed at COM startup. {error}.");
+            return None;
+        }
+        Err(_) => {
+            eprintln!("Rust MCP desktop activation worker failed.");
+            return None;
+        }
     };
-    let mut pipe = ClientOptions::new()
+    let mut pipe = match ClientOptions::new()
         .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(pipe_name(pid))
-        .ok()?;
-    let server = scope.server(&pipe)?;
-    if server.identity.pid != pid {
+    {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            eprintln!(
+                "Rust MCP activation pipe open failed (Win32 {}).",
+                error.raw_os_error().unwrap_or_default()
+            );
+            return None;
+        }
+    };
+    let Some(server) = scope
+        .server(&pipe)
+        .filter(|server| server.identity.pid == pid)
+    else {
+        eprintln!("Rust MCP activation pipe peer verification failed.");
         return None;
-    }
+    };
     let names = serde_json::to_vec(&environment::names()?).ok()?;
     if names.len() > MAX_NAMES_BYTES {
         return None;
@@ -58,6 +78,9 @@ pub(super) fn receive(config: &Path) -> Option<Owner> {
     let (owner, peer, hello, names) = runtime.block_on(async {
         let current = Owner::open(std::process::id())?;
         let access = Access::read(&current)?;
+        if !access.can_activate {
+            return None;
+        }
         let mut security = access.security()?;
         // SAFETY: the protected descriptor lives through pipe creation.
         let mut pipe = unsafe {

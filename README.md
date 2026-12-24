@@ -203,6 +203,14 @@ context. The host resolves the packaged desktop through the verified
 frontend's ancestry and pins its handle. The host itself can appear under
 the Windows COM launcher in a process tree.
 
+The per-user server uses the default [launching user](https://learn.microsoft.com/en-us/windows/win32/com/launching-user)
+identity. The client requests only [CLSCTX_LOCAL_SERVER](https://learn.microsoft.com/en-us/windows/win32/api/wtypesbase/ne-wtypesbase-clsctx)
+and respects the process-wide activation policy. This path requires a
+non-elevated desktop session without UIAccess. The client reports failed
+registry lookups, COM calls and activation pipe checks on stderr. COM call
+failures include the stage and hexadecimal HRESULT. Receiving a PID proves
+only COM activation. A verified MCP connection requires the remaining checks.
+
 The frontend sends the existing handshake and up to 64 KiB of JSON
 environment variable names. The host reconstructs their values from its
 own environment and the server's explicit `env` table in the registered
