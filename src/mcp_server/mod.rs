@@ -1,6 +1,7 @@
 //! MCP server runtime scaffolding built on `rmcp`.
 
 mod error;
+mod features;
 mod schema;
 
 use crate::lsp_client::{
@@ -35,6 +36,7 @@ pub type ServerResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 const DEFAULT_WORKSPACE_READY_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_WORKSPACE_LOADING_TIMEOUT: Duration = Duration::from_secs(60);
 const LOADING_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+const RELOAD_WORKSPACE: &str = "reload_workspace";
 
 /// Configuration used to create per-workspace rust-analyzer sessions on demand.
 #[derive(Debug, Clone)]
@@ -106,10 +108,15 @@ impl WorkspaceSessionConfig {
     fn spawn_initialized(
         &self,
         workspace_root: &Path,
+        features: Option<serde_json::Value>,
     ) -> Result<WorkspaceSession, WorkspaceSessionError> {
         let mut builder = WorkspaceSessionBuilder::new(&self.program, workspace_root)
             .args(&self.args)
             .ready_timeout(self.ready_timeout);
+
+        if let Some(features) = features {
+            builder = builder.cargo_features(features);
+        }
 
         if let Some(request_timeout) = self.request_timeout {
             builder = builder.request_timeout(request_timeout);
@@ -201,11 +208,14 @@ impl ServerState {
         };
 
         if must_spawn {
+            let features = features::read(&root)?;
             // Gracefully shut down the old session before replacing it.
             if let Some((_, mut old_session)) = slot.take() {
                 let _ = old_session.shutdown();
             }
-            let session = config.spawn_initialized(&root).map_err(ServerError::from)?;
+            let session = config
+                .spawn_initialized(&root, features)
+                .map_err(ServerError::from)?;
             *slot = Some((root.clone(), session));
         }
 
@@ -238,6 +248,9 @@ impl ServerState {
             }
         }
 
+        if !must_spawn && operation == RELOAD_WORKSPACE {
+            session.update_cargo_features(features::read(&root)?)?;
+        }
         f(session).map_err(|error| ServerError::from(error).with_operation(operation))
     }
 }
@@ -1036,7 +1049,7 @@ impl RustAnalyzerMcpServer {
             .workspace_session_config()
             .map(|c| c.workspace_loading_timeout)
             .unwrap_or(DEFAULT_WORKSPACE_LOADING_TIMEOUT);
-        self.with_workspace_session_blocking(workspace_root, "reload_workspace", move |session| {
+        self.with_workspace_session_blocking(workspace_root, RELOAD_WORKSPACE, move |session| {
             session.reload_workspace()?;
             session.wait_until_loaded(loading_timeout);
             Ok(())

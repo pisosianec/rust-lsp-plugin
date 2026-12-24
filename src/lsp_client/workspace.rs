@@ -248,6 +248,12 @@ impl WorkspaceSessionBuilder {
         self
     }
 
+    pub(crate) fn cargo_features(mut self, features: Value) -> Self {
+        self.initialization_options["cargo"]["features"] = features.clone();
+        self.workspace_configuration["rust-analyzer"]["cargo"]["features"] = features;
+        self
+    }
+
     /// Spawns the child process and creates a pre-initialize workspace session.
     pub fn spawn(self) -> Result<WorkspaceSession, WorkspaceSessionError> {
         let workspace_root = absolutize_path(self.workspace_root)?;
@@ -876,6 +882,26 @@ impl WorkspaceSession {
             .open_documents
             .remove(&path)
             .expect("document verified present"))
+    }
+
+    /// Update future configuration replies without losing open editor buffers.
+    pub(crate) fn update_cargo_features(
+        &mut self,
+        features: Option<Value>,
+    ) -> Result<(), WorkspaceSessionError> {
+        let mut next = self.workspace_configuration.clone();
+        let cargo = &mut next["rust-analyzer"]["cargo"];
+        if cargo.get("features") == features.as_ref() {
+            return Ok(());
+        }
+        if let Some(features) = features {
+            cargo["features"] = features;
+        } else if let Some(options) = cargo.as_object_mut() {
+            options.remove("features");
+        }
+        self.change_configuration(&next)?;
+        self.workspace_configuration = next;
+        Ok(())
     }
 
     /// Pushes a workspace configuration change notification.

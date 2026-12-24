@@ -9,6 +9,145 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[test]
+fn cargo_features_follow_the_root_and_both_lsp_configuration_paths() -> Result<(), Box<dyn Error>> {
+    let server = configured_server();
+    let root = create_temp_workspace("features");
+    let other = create_temp_workspace("default-features");
+    let config = root.join("rust-analyzer.toml");
+    let state = |path: &Path, operation| {
+        server
+            .state()
+            .with_workspace_session(path, operation, |session| {
+                session.request("state", json!(null))
+            })
+    };
+
+    for (setting, expected) in [
+        (r#""all""#, json!("all")),
+        (
+            r#"["extra", "engine/test-support"]"#,
+            json!(["extra", "engine/test-support"]),
+        ),
+        ("[]", json!([])),
+    ] {
+        fs::write(
+            &config,
+            format!("[cargo]\nfeatures = {setting}\nextraArgs = ['ignored']\n"),
+        )?;
+        let configured = state(&root, "request")?;
+        for options in [
+            &configured["initialize_params"]["initializationOptions"],
+            &configured["config_response"][0],
+        ] {
+            assert_eq!(options["cargo"]["features"], expected);
+            assert!(options["cargo"].get("extraArgs").is_none());
+            assert_eq!(options["cargo"]["buildScripts"]["enable"], true);
+            assert_eq!(options["procMacro"]["enable"], true);
+        }
+        let defaults = state(&other, "request")?;
+        assert!(
+            defaults["initialize_params"]["initializationOptions"]["cargo"]
+                .get("features")
+                .is_none()
+        );
+        assert!(
+            defaults["config_response"][0]["cargo"]
+                .get("features")
+                .is_none()
+        );
+    }
+    remove_temp_workspace(&root);
+    remove_temp_workspace(&other);
+    Ok(())
+}
+
+#[test]
+fn invalid_features_preserve_the_active_session_and_hide_file_contents()
+-> Result<(), Box<dyn Error>> {
+    let server = configured_server();
+    let root = create_temp_workspace("valid");
+    let invalid = create_temp_workspace("invalid");
+    let inspect = |path: &Path| {
+        server
+            .state()
+            .with_workspace_session(path, "request", |session| {
+                session.request("state", json!(null))
+            })
+    };
+    fs::write(
+        root.join("rust-analyzer.toml"),
+        "[cargo]\nautoreload = true",
+    )?;
+    let original = inspect(&root)?;
+    assert!(
+        original["config_response"][0]["cargo"]
+            .get("features")
+            .is_none()
+    );
+    for bad in ["[", "true", "'invalid'", "['']", "['--flag']", "[1]"] {
+        fs::write(
+            invalid.join("rust-analyzer.toml"),
+            format!("cargo.features = {bad} # private-input"),
+        )?;
+        let error = inspect(&invalid).unwrap_err();
+        assert_eq!(error.kind, ServerErrorKind::InvalidInput);
+        assert!(!error.message.contains("private-input"));
+        assert_eq!(
+            server.state().active_workspace_root(),
+            Some(fs::canonicalize(&root)?)
+        );
+    }
+    remove_temp_workspace(&root);
+    remove_temp_workspace(&invalid);
+    Ok(())
+}
+
+#[test]
+fn reload_updates_and_clears_features_without_dropping_open_buffers() -> Result<(), Box<dyn Error>>
+{
+    let server = configured_server();
+    let root = create_temp_workspace("feature-reload");
+    let config = root.join("rust-analyzer.toml");
+    let source = root.join("lib.rs");
+    fs::write(&source, "")?;
+    server
+        .state()
+        .with_workspace_session(&root, "open_document", |session| {
+            session.open_document(&source, "rust", 1, "pub fn unsaved() {}")?;
+            Ok(())
+        })?;
+    let reload = || {
+        server
+            .state()
+            .with_workspace_session(&root, "reload_workspace", |session| {
+                assert_eq!(
+                    session.document(&source)?.unwrap().text(),
+                    "pub fn unsaved() {}"
+                );
+                session.request("state", json!(null))
+            })
+    };
+    fs::write(&config, r#"cargo.features = "all""#)?;
+    let state = reload()?;
+    let cargo = &state["configuration_changes"][0]["settings"]["rust-analyzer"]["cargo"];
+    assert_eq!(cargo["features"], "all");
+    assert_eq!(cargo["autoreload"], true);
+    assert_eq!(
+        reload()?["configuration_changes"].as_array().unwrap().len(),
+        1
+    );
+    fs::write(&config, "cargo.features = 1")?;
+    assert_eq!(reload().unwrap_err().kind, ServerErrorKind::InvalidInput);
+    fs::remove_file(&config)?;
+    let state = reload()?;
+    let cargo = &state["configuration_changes"][1]["settings"]["rust-analyzer"]["cargo"];
+    assert_eq!(cargo["autoreload"], true);
+    assert!(cargo.get("features").is_none());
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[test]
 fn workspace_session_reuses_existing_session_for_the_same_root() -> Result<(), Box<dyn Error>> {
     let server = configured_server();
     let workspace_root = create_temp_workspace("session-reuse");
