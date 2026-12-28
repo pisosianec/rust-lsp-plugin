@@ -815,6 +815,45 @@ async fn warmup_returns_before_indexing_and_shares_counters_without_paths()
     Ok(())
 }
 
+#[test]
+fn admission_budget_includes_waiting_for_a_reservation() -> Result<(), Box<dyn Error>> {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()?
+        .block_on(async {
+            let host = configured_server();
+            let root = create_temp_workspace("reservation");
+            host.state().set_workspace_session_config(
+                mock_config().workspace_loading_timeout(Duration::from_millis(300)),
+            );
+            let mut client = Connection::connect(host.new_client()).await;
+            let args = json!({ "workspace_root": root });
+            // Occupy the only blocking worker before either root can be resolved.
+            let (release, held) = mpsc::channel::<()>();
+            let worker =
+                tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(5)));
+            for tool in ["analyzer_status", "reload_workspace"] {
+                let reply =
+                    tokio::time::timeout(Duration::from_secs(2), client.call(tool, args.clone()))
+                        .await?;
+                assert_eq!(reply["error"]["data"]["kind"], "not_ready");
+                assert_eq!(reply["error"]["data"]["operation"], tool);
+            }
+            assert_eq!(
+                client.tool("analyzer_metrics", json!({})).await["data"]["read_timeouts"],
+                1
+            );
+            release.send(())?;
+            worker.await??;
+            client.disconnect().await;
+            drop(host);
+            assert!(!root.join("mock-starts").exists());
+            remove_temp_workspace(&root);
+            Ok(())
+        })
+}
+
 #[tokio::test]
 async fn caller_deadlines_leave_one_indexer_running_without_replaying_requests()
 -> Result<(), Box<dyn Error>> {
@@ -845,6 +884,18 @@ async fn caller_deadlines_leave_one_indexer_running_without_replaying_requests()
             metrics["data"]["read_timeouts"],
             if tool == "workspace_symbols" { 2 } else { 1 }
         );
+        // A detached saved launch must no longer pin its caller's private view.
+        let closed = tokio::time::timeout(
+            Duration::from_millis(600),
+            a.tool(
+                "close_document",
+                json!({
+                    "workspace_root": root, "document_path": root.join("lib.rs")
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(closed["data"]["already_closed"], true);
         host.state().evict_idle(Duration::ZERO);
         fs::remove_file(root.join("mock-hold-index"))?;
         let observer = host.state();
@@ -971,7 +1022,12 @@ async fn a_private_edit_waits_for_an_outstanding_read_and_preserves_the_view()
     // until the original read times out and invalidates the transport.
     let first = a.receive().await;
     let second = a.receive().await;
-    assert!(first["error"].is_object() && second["error"].is_object());
+    for reply in [&first, &second] {
+        let error = &reply["error"]["data"];
+        assert_eq!(error["kind"], "timeout");
+        assert_eq!(error["retriable"], true);
+        assert_eq!(error["details"]["timeout_ms"], 2000);
+    }
     assert!(
         first["id"] == read && second["id"] == write
             || first["id"] == write && second["id"] == read

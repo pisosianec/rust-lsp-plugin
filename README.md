@@ -26,13 +26,17 @@ its original request ID. A fair read/write lock protects the selected
 workspace and client view until the response arrives. Edits, explicit
 refreshes, recovery and arbitrary mutable registry callbacks are exclusive.
 
-An MCP read waits up to 60 seconds for admission by default. A caller that
-times out receives `not_ready`. The admitted worker keeps consuming indexing
+MCP reads and refreshes wait up to 60 seconds for admission by default,
+including root resolution, queues and worker scheduling. A caller that
+times out receives `not_ready` and releases its lock on the client view
+while a saved launch continues. The worker keeps consuming indexing
 progress on the same saved process for up to three loading intervals (180
 seconds after initialization by default). A new request can join the load.
 Only the startup continues. An expired query or pending refresh is never
 replayed. Stalled loads eventually fail and enter the usual backoff. The
 explicit refresh and private document recovery paths keep their own limits.
+When a dispatched read times out, queued callers receive the same timeout
+duration and retry advice.
 
 ### Background warmup and metrics
 
@@ -42,7 +46,7 @@ The tool validates the root and settings, then returns `scheduled` as soon as
 the worker accepts the launch. This does not guarantee a successful load.
 Normal queries join the same launch without polling. The tool returns
 `ready` for reuse, `private` for an existing private view, or `busy` when
-the workspace or one of the two background slots is unavailable. No
+the workspace is busy or both background slots are occupied. No
 workspace is inferred from the desktop process's current directory.
 
 `analyzer_metrics` takes no arguments. It reports numeric totals in memory

@@ -15,8 +15,7 @@ use crate::lsp_client::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, oneshot};
 use tokio::task;
@@ -84,6 +83,42 @@ static WARMUP_SLOTS: tokio::sync::Semaphore =
 
 fn admission_timeout() -> ServerError {
     ServerError::not_ready("workspace is busy or still loading")
+}
+
+// One budget covers root resolution, both queues, launch and worker scheduling.
+// Once the worker claims admission the LSP operation owns its own timeout.
+async fn with_admission<T, F: Future<Output = Result<T, ServerError>>>(
+    limit: Option<Duration>,
+    run: impl FnOnce(oneshot::Sender<()>) -> F,
+    timed_out: impl FnOnce() -> ServerError,
+) -> Result<T, ServerError> {
+    let (admitted, mut admission) = oneshot::channel();
+    let operation = run(admitted);
+    let Some(limit) = limit else {
+        return operation.await;
+    };
+    tokio::pin!(operation);
+    tokio::select! {
+        result = &mut operation => result,
+        wait = tokio::time::timeout(limit, &mut admission) => {
+            if wait.is_err() {
+                admission.close();
+                if admission.try_recv().is_err() {
+                    return Err(timed_out());
+                }
+            }
+            operation.await
+        }
+    }
+}
+
+// The caller holds the view during saved startup. A worker may keep it
+// past cancellation only after committing to dispatch the actual operation.
+fn claim_view<G>(view: Weak<G>, admitted: oneshot::Sender<()>) -> Result<Arc<G>, ServerError> {
+    let cancelled = || ServerError::cancelled("workspace operation cancelled");
+    let guard = view.upgrade().ok_or_else(cancelled)?;
+    admitted.send(()).map_err(|_| cancelled())?;
+    Ok(guard)
 }
 
 struct Failure {
@@ -246,7 +281,7 @@ struct LiveSession {
     settings: CargoSettings,
     session: WorkspaceSession,
     last_reload: Option<reload::Completion>,
-    read_failed: AtomicBool,
+    read_failure: OnceLock<ServerError>,
 }
 
 pub(super) enum Operation {
@@ -395,7 +430,12 @@ impl ServerState {
                 if entry.live.as_ref().is_some_and(|live| !live.healthy())
                     && let Some(dead) = entry.detach()
                 {
-                    entry.record_failure(&dead.config, SessionError::Disconnected.into());
+                    let error = dead
+                        .read_failure
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| SessionError::Disconnected.into());
+                    entry.record_failure(&dead.config, error);
                     retired.push(dead);
                 }
                 if entry.idle(now, limit) {
@@ -512,12 +552,13 @@ impl ServerState {
         let mut saved = request
             .uses_saved(&view)
             .then(|| reservation.saved.blocking_write());
+        let private = saved.is_none();
         self.route(
             &reservation,
-            &mut view,
-            saved.as_deref_mut(),
+            saved.as_deref_mut().unwrap_or(&mut view),
+            private,
             request,
-            || false,
+            || Ok(()),
             |entry| f(entry.session()),
         )
         .map_err(|error| error.with_operation(operation))
@@ -554,9 +595,12 @@ impl ServerState {
         self.run_queued(root, Operation::Reload, |_| Ok(())).await
     }
 
-    async fn reserve_async(self: &Arc<Self>, root: PathBuf) -> Result<Reservation, ServerError> {
+    async fn reserve_async(
+        self: &Arc<Self>,
+        root: PathBuf,
+        config: Arc<WorkspaceSessionConfig>,
+    ) -> Result<Reservation, ServerError> {
         let state = self.clone();
-        let config = self.config()?;
         let arrived = Instant::now();
         task::spawn_blocking(move || state.reserve(&root, config, arrived))
             .await
@@ -581,7 +625,7 @@ impl ServerState {
     }
 
     pub(super) async fn warm(self: &Arc<Self>, root: PathBuf) -> Result<WarmupState, ServerError> {
-        let reservation = self.reserve_async(root).await?;
+        let reservation = self.reserve_async(root, self.config()?).await?;
         let Ok(view) = reservation.view.try_read() else {
             return Ok(WarmupState::Busy);
         };
@@ -628,68 +672,43 @@ impl ServerState {
         F: FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
         let operation = request.name();
-        let failed =
-            || ServerError::internal("workspace operation task failed").with_operation(operation);
-        let reservation = self.reserve_async(root).await?;
-
-        // Always take the client queue first. Only saved work needs the shared
-        // queue. Cancelling a waiter drops its guards without occupying a worker.
-        let remaining = || {
-            reservation
-                .config
-                .workspace_loading_timeout
-                .saturating_sub(reservation.arrived.elapsed())
-        };
-        let timed_out = |_| admission_timeout().with_operation(operation);
-        let view_lock = reservation.view.clone().write_owned();
-        let mut view = if matches!(request, Operation::Reload | Operation::RebuildProcMacros) {
-            tokio::time::timeout(remaining(), view_lock)
+        let config = self.config()?;
+        let limit = matches!(request, Operation::Reload | Operation::RebuildProcMacros)
+            .then_some(config.workspace_loading_timeout);
+        with_admission(
+            limit,
+            |admitted| async move {
+                let reservation = self.reserve_async(root, config).await?;
+                let view = reservation.view.clone().write_owned().await;
+                let (mut target, view) = if request.uses_saved(&view) {
+                    (reservation.saved.clone().write_owned().await, Some(view))
+                } else {
+                    (view, None)
+                };
+                let private = view.is_none();
+                let guard = Arc::new(view);
+                let pending = Arc::downgrade(&guard);
+                let state = self.clone();
+                task::spawn_blocking(move || {
+                    if admitted.is_closed() {
+                        return Err(admission_timeout());
+                    }
+                    state.route(
+                        &reservation,
+                        &mut target,
+                        private,
+                        request,
+                        || claim_view(pending, admitted),
+                        f,
+                    )
+                })
                 .await
-                .map_err(timed_out)?
-        } else {
-            view_lock.await
-        };
-        let mut saved = if request.uses_saved(&view) {
-            Some(
-                tokio::time::timeout(remaining(), reservation.saved.clone().write_owned())
-                    .await
-                    .map_err(timed_out)?,
-            )
-        } else {
-            None
-        };
-        let (admitted, mut admission) = oneshot::channel();
-        let wait_for_launch = saved.is_some();
-        let remaining = remaining();
-        let state = self.clone();
-        let (reply, result) = oneshot::channel();
-        task::spawn_blocking(move || {
-            let outcome = state.route(
-                &reservation,
-                &mut view,
-                saved.as_deref_mut(),
-                request,
-                || reply.is_closed() || admitted.send(()).is_err(),
-                f,
-            );
-            let _ = reply.send(outcome);
-        });
-        // Closing the admission channel prevents a timed-out refresh from
-        // running later. Once dispatched, the refresh owns its own deadline.
-        if wait_for_launch
-            && tokio::time::timeout(remaining, &mut admission)
-                .await
-                .is_err()
-        {
-            admission.close();
-            if admission.try_recv().is_err() {
-                return Err(admission_timeout().with_operation(operation));
-            }
-        }
-        result
-            .await
-            .map_err(|_| failed())?
-            .map_err(|error| error.with_operation(operation))
+                .map_err(|_| ServerError::internal("workspace operation task failed"))?
+            },
+            admission_timeout,
+        )
+        .await
+        .map_err(|error| error.with_operation(operation))
     }
 
     fn prepare(
@@ -729,11 +748,16 @@ impl ServerState {
         if entry.live.as_ref().is_some_and(|live| !live.healthy()) {
             // An exit between calls can be recovered before dispatch. Repeated
             // short-lived launches must not turn a queue into a restart loop.
-            let during_read = entry
+            let read_failure = entry
                 .live
                 .as_ref()
-                .is_some_and(|s| s.read_failed.load(Ordering::Acquire));
-            let error = entry.failed(reservation, SessionError::Disconnected.into());
+                .and_then(|s| s.read_failure.get())
+                .cloned();
+            let during_read = read_failure.is_some();
+            let error = entry.failed(
+                reservation,
+                read_failure.unwrap_or_else(|| SessionError::Disconnected.into()),
+            );
             if during_read
                 || entry
                     .failure
@@ -775,27 +799,25 @@ impl ServerState {
         Ok(None)
     }
 
-    fn route<T>(
+    fn route<T, G>(
         &self,
         reservation: &Reservation,
-        view: &mut Entry,
-        saved: Option<&mut Entry>,
+        entry: &mut Entry,
+        private: bool,
         request: Operation,
-        cancelled: impl FnOnce() -> bool,
+        admit: impl FnOnce() -> Result<G, ServerError>,
         f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
     ) -> Result<T, ServerError> {
         self.registry().check(self.client, reservation)?;
         // An open buffer on another path must not trigger recovery or mask
         // the missing buffer behind a Cargo settings or restart error.
         if let Operation::Document(_, path) = &request
-            && !view.has_document(path)?
+            && !entry.has_document(path)?
         {
             return Err(ServerError::document_not_available(path));
         }
-        let private = saved.is_none();
-        let entry = saved.unwrap_or(view);
         let opening = matches!(request, Operation::Open);
-        let result = self.execute(reservation, entry, private, request, cancelled, f);
+        let result = self.execute(reservation, entry, private, request, admit, f);
         if private {
             let open = entry.has_documents();
             if !open && !opening {
@@ -815,13 +837,13 @@ impl ServerState {
         result
     }
 
-    fn execute<T>(
+    fn execute<T, G>(
         &self,
         reservation: &Reservation,
         entry: &mut Entry,
         private: bool,
         request: Operation,
-        cancelled: impl FnOnce() -> bool,
+        admit: impl FnOnce() -> Result<G, ServerError>,
         f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
     ) -> Result<T, ServerError> {
         let reload = matches!(request, Operation::Reload);
@@ -830,14 +852,13 @@ impl ServerState {
         } else {
             self.prepare(reservation, entry, private, reload, || {})?
         };
-        {
+        let _view = {
             let mut registry = self.registry();
             let client = registry.check(self.client, reservation)?;
-            if cancelled() {
-                return Err(ServerError::cancelled("workspace operation cancelled"));
-            }
+            let view = admit()?;
             client.last_root = Some(reservation.root.clone());
-        }
+            view
+        };
 
         if reload {
             self.reload(reservation, entry, update)?;
@@ -920,7 +941,7 @@ impl Drop for LiveSession {
 
 impl LiveSession {
     fn healthy(&self) -> bool {
-        !self.read_failed.load(Ordering::Acquire)
+        self.read_failure.get().is_none()
             && self.session.phase() == WorkspaceSessionPhase::Ready
             && !self.session.is_disconnected()
     }
@@ -966,7 +987,7 @@ impl LiveSession {
             settings,
             session,
             last_reload: None,
-            read_failed: AtomicBool::new(false),
+            read_failure: OnceLock::new(),
         })
     }
 }

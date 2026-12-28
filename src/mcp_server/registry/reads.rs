@@ -51,7 +51,7 @@ impl Entry {
 
 struct ReadAccess {
     entry: Reader,
-    view: Option<Reader>,
+    private: bool,
     reservation: Reservation,
 }
 
@@ -67,38 +67,55 @@ impl ReadAccess {
             let client = registry.check(state.client, &self.reservation)?;
             client.last_root = Some(self.reservation.root.clone());
         }
-        let result = f(&live.session);
-        let failed = result.as_ref().is_err_and(transport_lost) || !live.healthy();
+        let result = f(&live.session).map_err(|error| {
+            let lost = transport_lost(&error);
+            let error = ServerError::from(error);
+            if lost {
+                live.read_failure.get_or_init(|| error.clone());
+            }
+            error
+        });
+        let failed = !live.healthy();
         if failed {
-            live.read_failed.store(true, Ordering::Release);
+            live.read_failure
+                .get_or_init(|| SessionError::Disconnected.into());
         }
         self.entry.touch();
-        let queue = if self.view.is_some() {
-            &self.reservation.saved
-        } else {
+        let queue = if self.private {
             &self.reservation.view
+        } else {
+            &self.reservation.saved
         };
         drop(self.entry);
         // Release a failed process as soon as its last reader exits. A queued
         // writer can take over recovery. Never retire a replacement session.
         if failed
             && let Ok(mut entry) = queue.try_write()
-            && entry
+            && let Some(error) = entry
                 .live
                 .as_ref()
-                .is_some_and(|s| s.read_failed.load(Ordering::Acquire))
+                .and_then(|s| s.read_failure.get())
+                .cloned()
         {
-            entry.failed(&self.reservation, SessionError::Disconnected.into());
+            entry.failed(&self.reservation, error);
         }
-        result.map_err(ServerError::from)
+        result
     }
 }
 
 impl ServerState {
-    async fn admit_read(
+    async fn run_read<T, F>(
         self: &Arc<Self>,
-        reservation: Reservation,
-    ) -> Result<ReadAccess, ServerError> {
+        root: PathBuf,
+        config: Arc<WorkspaceSessionConfig>,
+        admitted: oneshot::Sender<()>,
+        f: F,
+    ) -> Result<T, ServerError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
+    {
+        let reservation = self.reserve_async(root, config).await?;
         let view = Admission::acquire(&reservation.view, true).await;
         let (mut target, view) = if view.entry().has_documents() {
             (view, None)
@@ -109,12 +126,18 @@ impl ServerState {
                 Some(view),
             )
         };
+        let private = view.is_none();
+        let guard = Arc::new(view);
+        let pending = Arc::downgrade(&guard);
         let state = self.clone();
         task::spawn_blocking(move || {
+            if admitted.is_closed() {
+                return Err(admission_timeout());
+            }
             state.registry().check(state.client, &reservation)?;
             match &mut target {
                 Admission::Prepare(entry) => {
-                    state.prepare(&reservation, entry, view.is_none(), false, || {})?;
+                    state.prepare(&reservation, entry, private, false, || {})?;
                     entry.touch();
                 }
                 Admission::Join(entry) => {
@@ -134,22 +157,23 @@ impl ServerState {
                         ));
                     }
                     if let Err(error) = live.session.drain_background_events() {
-                        live.read_failed.store(true, Ordering::Release);
-                        return Err(error.into());
+                        return Err(live.read_failure.get_or_init(|| error.into()).clone());
                     }
-                    if view.is_some() {
+                    if !private {
                         state.count(&reservation.config, |m| m.reuses += 1);
                     }
                 }
             }
-            Ok(ReadAccess {
+            let _view = claim_view(pending, admitted)?;
+            ReadAccess {
                 entry: target.share(),
-                view,
+                private,
                 reservation,
-            })
+            }
+            .dispatch(&state, f)
         })
         .await
-        .map_err(|_| ServerError::internal("workspace read preparation failed"))?
+        .map_err(|_| ServerError::internal("workspace read failed"))?
     }
 
     pub(in crate::mcp_server) async fn read<T, F>(
@@ -161,26 +185,15 @@ impl ServerState {
         T: Send + 'static,
         F: FnOnce(&WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
-        let reservation = self.reserve_async(root).await?;
-        let config = reservation.config.clone();
-        let access = tokio::time::timeout(
-            config.workspace_loading_timeout,
-            self.admit_read(reservation),
+        let config = self.config()?;
+        with_admission(
+            Some(config.workspace_loading_timeout),
+            |admitted| self.run_read(root, config.clone(), admitted, f),
+            || {
+                self.count(&config, |m| m.read_timeouts += 1);
+                admission_timeout()
+            },
         )
         .await
-        .map_err(|_| {
-            self.count(&config, |m| m.read_timeouts += 1);
-            admission_timeout()
-        })??;
-        let (reply, result) = oneshot::channel();
-        let state = self.clone();
-        task::spawn_blocking(move || {
-            if !reply.is_closed() {
-                let _ = reply.send(access.dispatch(&state, f));
-            }
-        });
-        result
-            .await
-            .map_err(|_| ServerError::internal("workspace read failed"))?
     }
 }
