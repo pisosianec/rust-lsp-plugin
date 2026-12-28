@@ -1,6 +1,7 @@
 //! MCP server runtime scaffolding built on `rmcp`.
 
 mod cargo_settings;
+mod diagnostics;
 mod error;
 mod extensions;
 mod identity;
@@ -197,6 +198,7 @@ impl Default for RustAnalyzerMcpServer {
 impl RustAnalyzerMcpServer {
     fn routes() -> ToolRouter<Self> {
         let mut routes = Self::tool_router()
+            + Self::diagnostics_router()
             + Self::extensions_router()
             + Self::navigation_router()
             + Self::inspect_router();
