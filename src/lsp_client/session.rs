@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, BufWriter};
+use std::io::{self, BufRead, BufReader, BufWriter, Read};
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,26 @@ const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_CANCEL_INTERVAL: Duration = Duration::from_millis(25);
 const HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 pub(super) const HOST_EVENT_LIMIT: usize = 1024;
+
+// Scope the token to the synchronous dispatch, never to the shared analyzer
+// or its startup. Dropping a cancelled future must release a blocked reader.
+tokio::task_local! {
+    pub(crate) static READ_CANCEL: CancellationToken;
+}
+
+fn read_cancelled() -> bool {
+    READ_CANCEL
+        .try_with(CancellationToken::is_cancelled)
+        .unwrap_or(false)
+}
+
+fn cancelled_request() -> SessionError {
+    SessionError::ServerError(ResponseError {
+        code: -32800,
+        message: "read cancelled".into(),
+        data: None,
+    })
+}
 
 // Both MCP modes cancel active waits on host exit. Only the Windows daemon
 // requires nested jobs. Standalone must also work when nesting is unavailable.
@@ -249,11 +269,13 @@ impl SessionBuilder {
             (Events::All(tx), rx, Some(handle))
         };
         let terminated = Arc::new(AtomicBool::new(false));
+        let analysis = Arc::new(AnalysisStatus::default());
         let reader_handle = spawn_stdout_thread(
             stdout,
             Arc::clone(&pending),
             event_tx,
             Arc::clone(&terminated),
+            analysis.clone(),
         );
 
         Ok(Session {
@@ -267,6 +289,7 @@ impl SessionBuilder {
             reader_handle: Mutex::new(Some(reader_handle)),
             stderr_handle: Mutex::new(stderr_handle),
             terminated,
+            analysis,
             request_timeout: self.request_timeout,
             shutdown_timeout: self.shutdown_timeout,
             shutdown_sent: AtomicBool::new(false),
@@ -335,13 +358,37 @@ pub struct Session {
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     stderr_handle: Mutex<Option<JoinHandle<()>>>,
     terminated: Arc<AtomicBool>,
+    analysis: Arc<AnalysisStatus>,
     request_timeout: Option<Duration>,
     shutdown_timeout: Duration,
     shutdown_sent: AtomicBool,
     host_shutdown: Option<CancellationToken>,
 }
 
+// The stdout reader is the sole writer. Odd revisions identify uninterrupted
+// healthy intervals. A complete reload between two samples must be observable.
+#[derive(Default)]
+struct AnalysisStatus(AtomicU64);
+
+impl AnalysisStatus {
+    fn update(&self, params: &Value) {
+        let ready = params["quiescent"] == true && params["health"] == "ok";
+        if self.revision().is_some() != ready {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn revision(&self) -> Option<u64> {
+        let revision = self.0.load(Ordering::Acquire);
+        (revision % 2 == 1).then_some(revision)
+    }
+}
+
 impl Session {
+    pub(super) fn analysis_revision(&self) -> Option<u64> {
+        self.analysis.revision()
+    }
+
     pub(super) fn supervised(&self) -> bool {
         self.host_shutdown.is_some()
     }
@@ -376,7 +423,7 @@ impl Session {
         rx: &Receiver<T>,
         timeout: Option<Duration>,
     ) -> Result<T, RecvTimeoutError> {
-        if self.host_shutdown.is_none() {
+        if self.host_shutdown.is_none() && READ_CANCEL.try_with(|_| ()).is_err() {
             return match timeout {
                 Some(limit) => rx.recv_timeout(limit),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -384,7 +431,7 @@ impl Session {
         }
         let start = Instant::now();
         loop {
-            if self.stopping() {
+            if self.stopping() || read_cancelled() {
                 return Err(RecvTimeoutError::Disconnected);
             }
             let slice = timeout.map_or(HOST_CANCEL_INTERVAL, |limit| {
@@ -450,6 +497,9 @@ impl Session {
     where
         P: Serialize,
     {
+        if read_cancelled() {
+            return Err(cancelled_request());
+        }
         let request_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let message = Message::Request(Request::new(
             request_id_from_outgoing(request_id)?,
@@ -481,6 +531,10 @@ impl Session {
                     .lock()
                     .expect("pending map poisoned")
                     .remove(&request_id);
+                if read_cancelled() {
+                    let _ = self.cancel_request(request_id_from_outgoing(request_id)?);
+                    return Err(cancelled_request());
+                }
                 match error {
                     RecvTimeoutError::Timeout => Err(SessionError::RequestTimeout {
                         method: method.to_owned(),
@@ -682,18 +736,64 @@ impl Events {
     }
 }
 
+// lsp-server 0.7.9 resizes its payload buffer from Content-Length before
+// reading the body. Bound that allocation before decoding an extension reply.
+fn read_bounded(input: &mut impl BufRead) -> io::Result<Option<Message>> {
+    const HEADER_LIMIT: usize = 16 * 1024;
+    const BODY_LIMIT: usize = 32 * 1024 * 1024;
+    let mut header = String::new();
+    loop {
+        let start = header.len();
+        let read = (&mut *input)
+            .take((HEADER_LIMIT - start) as u64)
+            .read_line(&mut header)?;
+        if read == 0 && start == 0 {
+            return Ok(None);
+        }
+        let line = header[start..].strip_suffix("\r\n").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized or malformed LSP header",
+            )
+        })?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(": ")
+            && name.eq_ignore_ascii_case("Content-Length")
+            && value.parse::<usize>().is_ok_and(|len| len > BODY_LIMIT)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP response exceeds 32 MiB",
+            ));
+        }
+    }
+    Message::read(&mut header.as_bytes().chain(input))
+}
+
 fn spawn_stdout_thread(
     stdout: ChildStdout,
     pending: PendingMap,
     event_tx: Events,
     terminated: Arc<AtomicBool>,
+    analysis: Arc<AnalysisStatus>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
 
         loop {
-            match Message::read(&mut reader) {
+            let message = match &event_tx {
+                Events::Supervised(_) => read_bounded(&mut reader),
+                Events::All(_) => Message::read(&mut reader),
+            };
+            match message {
                 Ok(Some(message)) => {
+                    if let Message::Notification(n) = &message
+                        && n.method == "experimental/serverStatus"
+                    {
+                        analysis.update(&n.params);
+                    }
                     if let Err(error) = handle_incoming_message(message, &pending, &event_tx) {
                         terminated.store(true, Ordering::SeqCst);
                         close_pending(&pending, error);
@@ -812,6 +912,49 @@ fn parse_outgoing_response_id(id: &RequestId) -> Result<u64, SessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervised_frames_bound_headers_and_body_without_consuming_the_next_reply() {
+        let mut frames = Vec::new();
+        for id in [1, 2] {
+            Message::Response(Response::new_ok(RequestId::from(id), "🦀"))
+                .write(&mut frames)
+                .unwrap();
+        }
+        let mut input = frames.as_slice();
+        for id in [1, 2] {
+            let Some(Message::Response(r)) = read_bounded(&mut input).unwrap() else {
+                panic!()
+            };
+            assert_eq!(r.id, RequestId::from(id));
+        }
+        assert!(read_bounded(&mut input).unwrap().is_none());
+        for bad in [
+            "x".repeat(20_000),
+            "content-length: 33554433\r\n\r\n".into(),
+        ] {
+            assert_eq!(
+                read_bounded(&mut bad.as_bytes()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_analysis_is_observable_even_after_recovery() {
+        let status = AnalysisStatus::default();
+        let ok = json!({"health":"ok", "quiescent":true});
+        assert_eq!(status.revision(), None);
+        status.update(&ok);
+        let first = status.revision().unwrap();
+        status.update(&ok);
+        assert_eq!(status.revision(), Some(first));
+        status.update(&json!({"health":"ok","quiescent":false}));
+        status.update(&ok);
+        assert_ne!(status.revision().unwrap(), first);
+        status.update(&json!({"health":"warning","quiescent":true}));
+        assert_eq!(status.revision(), None);
+    }
 
     #[test]
     fn supervised_events_skip_raw_notifications_and_never_block_responses() {

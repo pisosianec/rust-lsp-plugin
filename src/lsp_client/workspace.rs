@@ -155,6 +155,15 @@ impl TrackedDocument {
 /// Errors produced by the workspace session layer.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceSessionError {
+    /// Invalid parameters for a document query.
+    #[error("{0}")]
+    InvalidInput(String),
+    /// The analyzer cannot serve this query.
+    #[error("{0}")]
+    Unsupported(String),
+    /// The current document view cannot be verified.
+    #[error("{0}")]
+    NotReady(String),
     /// A lower-level transport or JSON-RPC operation failed.
     #[error(transparent)]
     Session(#[from] SessionError),
@@ -1357,7 +1366,11 @@ impl WorkspaceSession {
             .unwrap_or_else(|| file_uri_from_path(&path)))
     }
 
-    fn text_document_identifier(
+    pub(crate) fn analysis_revision(&self) -> Option<u64> {
+        self.session.analysis_revision()
+    }
+
+    pub(crate) fn text_document_identifier(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<TextDocumentIdentifier, WorkspaceSessionError> {
@@ -1367,7 +1380,7 @@ impl WorkspaceSession {
         })
     }
 
-    fn typed_request<R, P>(
+    pub(crate) fn typed_request<R, P>(
         &self,
         method: &'static str,
         params: P,
@@ -1405,10 +1418,13 @@ fn default_client_capabilities() -> ClientCapabilities {
             "applyEdit": false,
             "configuration": true,
             "workspaceEdit": {
+                "documentChanges": true,
                 "resourceOperations": ["create", "rename", "delete"],
             },
         },
         "textDocument": {
+            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+            "diagnostic": { "relatedDocumentSupport": true },
             "synchronization": {
                 "didSave": true,
                 "dynamicRegistration": false,
@@ -1416,6 +1432,8 @@ fn default_client_capabilities() -> ClientCapabilities {
                 "willSaveWaitUntil": false,
             },
             "codeAction": {
+                "dataSupport": true,
+                "resolveSupport": { "properties": ["edit"] },
                 "codeActionLiteralSupport": {
                     "codeActionKind": {
                         "valueSet": [
@@ -1444,7 +1462,7 @@ fn default_client_capabilities() -> ClientCapabilities {
             "codeActionGroup": true,
             "hoverActions": true,
             "serverStatusNotification": true,
-            "snippetTextEdit": true,
+            "snippetTextEdit": false,
             "testExplorer": true,
         },
     }))

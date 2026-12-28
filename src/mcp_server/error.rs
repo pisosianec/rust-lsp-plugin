@@ -182,9 +182,13 @@ impl From<SessionError> for ServerError {
             SessionError::RequestTimeout { method, timeout } => Self::timeout(method, timeout),
             SessionError::Protocol(message) => Self::protocol(message),
             SessionError::Disconnected => Self::internal("rust-analyzer session disconnected"),
-            SessionError::ServerError(error) => {
-                Self::protocol(format!("rust-analyzer request failed: {}", error.message))
-            }
+            SessionError::ServerError(error) => match error.code {
+                -32601 => Self::capability_unsupported("method unavailable in this analyzer"),
+                -32602 => Self::invalid_input("analyzer rejected query parameters"),
+                -32800 | -32802 => Self::cancelled("analysis request cancelled"),
+                -32801 => Self::not_ready("the document changed during analysis"),
+                _ => Self::protocol(format!("rust-analyzer request failed: {}", error.message)),
+            },
             SessionError::ProcessExitTimeout { timeout } => Self::new(
                 ServerErrorKind::Timeout,
                 format!("shutdown timed out after {:?}", timeout),
@@ -206,6 +210,9 @@ impl From<WorkspaceSessionError> for ServerError {
     fn from(value: WorkspaceSessionError) -> Self {
         match value {
             WorkspaceSessionError::Session(error) => error.into(),
+            WorkspaceSessionError::InvalidInput(message) => Self::invalid_input(message),
+            WorkspaceSessionError::Unsupported(message) => Self::capability_unsupported(message),
+            WorkspaceSessionError::NotReady(message) => Self::not_ready(message),
             WorkspaceSessionError::InvalidPhase { operation, phase } => {
                 let error = match phase {
                     WorkspaceSessionPhase::PreInitialize | WorkspaceSessionPhase::Initializing => {

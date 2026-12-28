@@ -186,14 +186,27 @@ impl ServerState {
         F: FnOnce(&WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
         let config = self.config()?;
-        with_admission(
+        let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let read = with_admission(
             Some(config.workspace_loading_timeout),
-            |admitted| self.run_read(root, config.clone(), admitted, f),
+            |admitted| {
+                self.run_read(root, config.clone(), admitted, move |session| {
+                    crate::lsp_client::session::READ_CANCEL.sync_scope(cancel, || f(session))
+                })
+            },
             || {
                 self.count(&config, |m| m.read_timeouts += 1);
                 admission_timeout()
             },
-        )
-        .await
+        );
+        // A compound query must not turn N separate LSP timeouts into an
+        // unbounded hold on a client view. Preserve the launch budget.
+        let budget = config
+            .workspace_loading_timeout
+            .saturating_add(Duration::from_secs(60));
+        tokio::time::timeout(budget, read)
+            .await
+            .map_err(|_| ServerError::timeout("workspace read", budget))?
     }
 }
