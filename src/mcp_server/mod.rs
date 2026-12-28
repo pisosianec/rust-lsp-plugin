@@ -154,7 +154,10 @@ impl WorkspaceSessionConfig {
             builder = builder.env(key, value);
         }
 
-        if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if shutdown
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
             return Err(crate::lsp_client::SessionError::Disconnected.into());
         }
         let mut session = builder.spawn_for_host(shutdown)?;
@@ -216,6 +219,22 @@ impl RustAnalyzerMcpServer {
     /// Returns this connection's state. Copies refer to the same client.
     pub fn state(&self) -> Arc<ServerState> {
         Arc::clone(&self.state)
+    }
+
+    async fn read_workspace<T, F>(
+        &self,
+        root: PathBuf,
+        operation: &'static str,
+        f: F,
+    ) -> Result<T, ErrorData>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
+    {
+        self.state
+            .read(root, f)
+            .await
+            .map_err(|error| error.with_operation(operation).into())
     }
 
     async fn with_workspace_session_blocking<T, F>(
@@ -640,7 +659,7 @@ impl RustAnalyzerMcpServer {
         let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let result = self
-            .with_workspace_session_blocking(workspace_root, "hover", move |session| {
+            .read_workspace(workspace_root, "hover", move |session| {
                 session.hover(&document_path, position)
             })
             .await?;
@@ -671,7 +690,7 @@ impl RustAnalyzerMcpServer {
         let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let result = self
-            .with_workspace_session_blocking(workspace_root, "definitions", move |session| {
+            .read_workspace(workspace_root, "definitions", move |session| {
                 session.goto_definition(&document_path, position)
             })
             .await?;
@@ -702,7 +721,7 @@ impl RustAnalyzerMcpServer {
         let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let result: Option<Vec<lsp_types::Location>> = self
-            .with_workspace_session_blocking(workspace_root, "references", move |session| {
+            .read_workspace(workspace_root, "references", move |session| {
                 session.references(&document_path, position, true)
             })
             .await?;
@@ -736,7 +755,7 @@ impl RustAnalyzerMcpServer {
         let workspace_root = params.workspace_root;
         let query = params.query;
         let result = self
-            .with_workspace_session_blocking(workspace_root, "workspace_symbols", move |session| {
+            .read_workspace(workspace_root, "workspace_symbols", move |session| {
                 session.workspace_symbols(query)
             })
             .await?;
@@ -764,9 +783,12 @@ impl RustAnalyzerMcpServer {
     ) -> Result<Json<ReadOnlyToolResult<AnalyzerStatusSummary>>, ErrorData> {
         let params = params.0;
         let workspace_root = params.workspace_root;
-        let document_path = params.document_path.map(checked_document_path).transpose()?;
+        let document_path = params
+            .document_path
+            .map(checked_document_path)
+            .transpose()?;
         let status = self
-            .with_workspace_session_blocking(workspace_root, "analyzer_status", move |session| {
+            .read_workspace(workspace_root, "analyzer_status", move |session| {
                 session.analyzer_status(document_path.as_ref())
             })
             .await?;
@@ -796,7 +818,7 @@ impl RustAnalyzerMcpServer {
         let workspace_root = params.workspace_root;
         let document_path = checked_document_path(params.document_path)?;
         let tree = self
-            .with_workspace_session_blocking(workspace_root, "view_syntax_tree", move |session| {
+            .read_workspace(workspace_root, "view_syntax_tree", move |session| {
                 session.view_syntax_tree(&document_path)
             })
             .await?;
@@ -970,7 +992,7 @@ impl RustAnalyzerMcpServer {
         let position = to_lsp_position(params.position);
         let new_name = params.new_name;
         let (summary, edit) = self
-            .with_workspace_session_blocking(workspace_root, "rename_symbol", move |session| {
+            .read_workspace(workspace_root, "rename_symbol", move |session| {
                 let workspace_edit = session.rename(&document_path, position, &new_name)?;
                 Ok((
                     RenameSummary {

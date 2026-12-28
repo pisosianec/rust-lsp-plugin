@@ -190,7 +190,10 @@ fn reload_updates_cargo_settings_without_dropping_open_buffers() -> Result<(), B
     let configured = reload()?;
     let settings = reloaded_settings(&configured, 2);
     assert_eq!(settings["cargo"]["features"], "all");
-    assert_eq!(settings["cargo"]["extraArgs"], json!(["--profile=analysis"]));
+    assert_eq!(
+        settings["cargo"]["extraArgs"],
+        json!(["--profile=analysis"])
+    );
 
     for bad in [
         "cargo.features = 1",
@@ -305,7 +308,10 @@ fn concurrent_startup_and_operations_do_not_block_another_root() -> Result<(), B
         let first = first.join().unwrap()?;
         assert_ne!(first, other);
         assert_eq!(second.join().unwrap()?, first);
-        assert_eq!(fs::read_to_string(a.join("mock-starts"))?.lines().count(), 1);
+        assert_eq!(
+            fs::read_to_string(a.join("mock-starts"))?.lines().count(),
+            1
+        );
 
         let (entered, waiting) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
@@ -336,7 +342,8 @@ fn concurrent_startup_and_operations_do_not_block_another_root() -> Result<(), B
 }
 
 #[test]
-fn failed_startup_and_disconnection_throttle_only_the_affected_queue() -> Result<(), Box<dyn Error>> {
+fn failed_startup_and_disconnection_throttle_only_the_affected_queue() -> Result<(), Box<dyn Error>>
+{
     let state = configured_server().state();
     let root = create_temp_workspace("recovery");
     let other = create_temp_workspace("unaffected");
@@ -345,9 +352,17 @@ fn failed_startup_and_disconnection_throttle_only_the_affected_queue() -> Result
     assert!(pid(&state, &root).is_err());
     fs::remove_file(root.join("mock-fail"))?;
     for _ in 0..3 {
-        assert_eq!(pid(&state, &root).unwrap_err().kind, ServerErrorKind::NotReady);
+        assert_eq!(
+            pid(&state, &root).unwrap_err().kind,
+            ServerErrorKind::NotReady
+        );
     }
-    assert_eq!(fs::read_to_string(root.join("mock-starts"))?.lines().count(), 1);
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
+        1
+    );
     assert_eq!(pid(&state, &other)?, healthy);
     thread::sleep(Duration::from_secs(1));
     let recovered = pid(&state, &root)?;
@@ -362,7 +377,9 @@ fn failed_startup_and_disconnection_throttle_only_the_affected_queue() -> Result
     thread::sleep(Duration::from_secs(2));
     pid(&state, &root)?;
     assert_eq!(
-        fs::read_to_string(root.join("mock-starts"))?.lines().count(),
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
         3
     );
     drop(state);
@@ -408,7 +425,10 @@ fn compatibility_tracks_effective_settings_and_launch_inputs() -> Result<(), Box
         &config,
         "cargo.features = ['a', 'b']\ncargo.extraArgs = ['--profile=analysis']",
     )?;
-    assert_eq!(pid(&state, &root).unwrap_err().kind, ServerErrorKind::NotReady);
+    assert_eq!(
+        pid(&state, &root).unwrap_err().kind,
+        ServerErrorKind::NotReady
+    );
     state.with_workspace_session(&root, "reload_workspace", |_| Ok(()))?;
     assert_eq!(pid(&state, &root)?, first);
     fs::write(
@@ -428,7 +448,9 @@ fn compatibility_tracks_effective_settings_and_launch_inputs() -> Result<(), Box
     state.set_workspace_session_config(target.env("RUSTFLAGS", "-Cdebuginfo=0"));
     pid(&state, &root)?;
     assert_eq!(
-        fs::read_to_string(root.join("mock-starts"))?.lines().count(),
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
         5
     );
     drop(state);
@@ -684,6 +706,13 @@ impl Connection {
     }
 
     async fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let id = self.begin(name, arguments).await;
+        let response = self.receive().await;
+        assert_eq!(response["id"], id);
+        response
+    }
+
+    async fn begin(&mut self, name: &str, arguments: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({
@@ -691,9 +720,7 @@ impl Connection {
             "params": { "name": name, "arguments": arguments }
         }))
         .await;
-        let response = self.receive().await;
-        assert_eq!(response["id"], id);
-        response
+        id
     }
 
     async fn tool(&mut self, name: &str, arguments: Value) -> Value {
@@ -720,13 +747,102 @@ impl Connection {
     }
 }
 
+async fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "fixture gate was never reached");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn overlapping_reads_on_one_transport_and_across_clients_share_one_analyzer()
+-> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let root = create_temp_workspace("parallel-reads");
+    host.state()
+        .set_workspace_session_config(mock_config().request_timeout(Duration::from_secs(4)));
+    let mut a = Connection::connect(host.new_client()).await;
+    let mut b = Connection::connect(host.new_client()).await;
+    a.analyzer(&root).await;
+    let query = |name: &str| json!({ "workspace_root": root, "query": name });
+    for same_client in [true, false] {
+        let first = a.begin("workspace_symbols", query("hold_first")).await;
+        let gate = root.join("mock-reading");
+        wait_for_file(&gate).await;
+        fs::remove_file(gate)?;
+        host.state().evict_idle(Duration::ZERO);
+        let other = if same_client { &mut a } else { &mut b };
+        let second = other.tool("workspace_symbols", query("second")).await;
+        assert_eq!(second["data"][0]["name"], "second");
+        b.tool("workspace_symbols", query("release")).await;
+        let reply = a.receive().await;
+        assert_eq!(reply["id"], first);
+        assert_eq!(
+            reply["result"]["structuredContent"]["data"][0]["name"],
+            "hold_first"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
+        1
+    );
+    a.disconnect().await;
+    b.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_private_edit_waits_for_an_outstanding_read_and_preserves_the_view()
+-> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let root = create_temp_workspace("read-barrier");
+    let source = root.join("lib.rs");
+    fs::write(&source, "")?;
+    host.state()
+        .set_workspace_session_config(mock_config().request_timeout(Duration::from_secs(2)));
+    let mut a = Connection::connect(host.new_client()).await;
+    let edit = json!({ "workspace_root": root, "document_path": source, "text": "fn a() {}" });
+    a.tool("open_document", edit.clone()).await;
+    let read = a
+        .begin(
+            "workspace_symbols",
+            json!({ "workspace_root": root, "query": "hold_first" }),
+        )
+        .await;
+    wait_for_file(&root.join("mock-reading")).await;
+    let write = a.begin("replace_document", edit.clone()).await;
+    // The mock services writes immediately. This edit must stay queued
+    // until the original read times out and invalidates the transport.
+    let first = a.receive().await;
+    let second = a.receive().await;
+    assert!(first["error"].is_object() && second["error"].is_object());
+    assert!(
+        first["id"] == read && second["id"] == write
+            || first["id"] == write && second["id"] == read
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let updated = a.tool("replace_document", edit).await;
+    assert_eq!(updated["data"]["version"], 1);
+    a.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
 #[tokio::test]
 async fn document_validation_precedes_launch_and_recovery() -> Result<(), Box<dyn Error>> {
     let root = create_temp_workspace("document-input");
     let mut client = Connection::connect(configured_server()).await;
-    let edit = |path: &Path| json!({
-        "workspace_root": root, "document_path": path, "text": "fn local() {}"
-    });
+    let edit = |path: &Path| {
+        json!({
+            "workspace_root": root, "document_path": path, "text": "fn local() {}"
+        })
+    };
     for path in [PathBuf::from("relative.rs"), root.join("bad\0name.rs")] {
         let response = client.call("open_document", edit(&path)).await;
         assert_eq!(response["error"]["data"]["kind"], "invalid_input");
@@ -767,8 +883,16 @@ async fn incomplete_macro_rebuild_preserves_the_private_snapshot() -> Result<(),
         .call("rebuild_proc_macros", json!({ "workspace_root": root }))
         .await;
     assert_eq!(response["error"]["data"]["kind"], "not_ready");
-    assert_eq!(response["error"]["data"]["operation"], "rebuild_proc_macros");
-    assert_eq!(fs::read_to_string(root.join("mock-starts"))?.lines().count(), 1);
+    assert_eq!(
+        response["error"]["data"]["operation"],
+        "rebuild_proc_macros"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
+        1
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
     let replaced = client.tool("replace_document", edit).await;
     assert_eq!(replaced["data"]["version"], 1);
@@ -809,7 +933,11 @@ async fn overlapping_mcp_reloads_share_one_pass_per_revision() -> Result<(), Box
     // even if no other client sends an explicit reload for that change.
     for (path, text, count) in [
         (&member, "[package]\nname = 'two'", 3),
-        (&root.join("rust-analyzer.toml"), "cargo.features = 'all'", 5),
+        (
+            &root.join("rust-analyzer.toml"),
+            "cargo.features = 'all'",
+            5,
+        ),
     ] {
         fs::write(root.join("mock-hold-reload"), "")?;
         let edit = async {
@@ -838,13 +966,15 @@ async fn overlapping_mcp_reloads_share_one_pass_per_revision() -> Result<(), Box
 }
 
 #[test]
-fn replaced_configuration_cannot_complete_another_generations_reload() -> Result<(), Box<dyn Error>> {
+fn replaced_configuration_cannot_complete_another_generations_reload() -> Result<(), Box<dyn Error>>
+{
     let state = configured_server().state();
     let root = create_temp_workspace("reload-generation");
     let first = pid(&state, &root)?;
     fs::write(root.join("mock-hold-reload"), "")?;
     thread::scope(|scope| -> Result<(), Box<dyn Error>> {
-        let old = scope.spawn(|| state.with_workspace_session(&root, "reload_workspace", |_| Ok(())));
+        let old =
+            scope.spawn(|| state.with_workspace_session(&root, "reload_workspace", |_| Ok(())));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !root.join("mock-reloading").exists() {
             assert!(Instant::now() < deadline);
@@ -855,7 +985,10 @@ fn replaced_configuration_cannot_complete_another_generations_reload() -> Result
         let current = state.with_workspace_session(&root, "reload_workspace", |session| {
             session.request("state", Value::Null)
         })?;
-        assert_eq!(old.join().unwrap().unwrap_err().kind, ServerErrorKind::NotReady);
+        assert_eq!(
+            old.join().unwrap().unwrap_err().kind,
+            ServerErrorKind::NotReady
+        );
         assert_ne!(current["pid"], first);
         assert_eq!(current["reload_workspace_requests"], 1);
         Ok(())
@@ -883,9 +1016,11 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
     assert_eq!(shared, other);
 
     let document = json!({ "workspace_root": root, "document_path": source });
-    let edit = |text: &str| json!({
-        "workspace_root": root, "document_path": source, "text": text
-    });
+    let edit = |text: &str| {
+        json!({
+            "workspace_root": root, "document_path": source, "text": text
+        })
+    };
     let query = json!({
         "workspace_root": root, "document_path": caller,
         "position": { "line": 0, "character": 12 }
@@ -947,7 +1082,9 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
     assert_eq!(a.tool("references", query).await["data"], json!([]));
     assert_eq!(a.analyzer(&root).await, shared);
     assert_eq!(
-        fs::read_to_string(root.join("mock-starts"))?.lines().count(),
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
         3
     );
     a.disconnect().await;

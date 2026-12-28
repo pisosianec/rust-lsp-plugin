@@ -24,7 +24,13 @@ fn registry_startup() -> io::Result<bool> {
         // One fixture keeps all LSP pipes open across a direct child exit.
         // The worker exits on its own even if process containment fails.
         let inherit = Path::new("mock-inherit-pipes").exists();
-        let pipe = || if inherit { Stdio::inherit() } else { Stdio::null() };
+        let pipe = || {
+            if inherit {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            }
+        };
         let worker = Command::new(std::env::current_exe()?)
             .arg("--mock-worker")
             .stdin(pipe())
@@ -75,6 +81,7 @@ fn main() -> io::Result<()> {
     let mut initialize_params = None;
     let mut initialized_received = false;
     let mut config_response = Value::Null;
+    let mut delayed_symbol = None;
 
     while let Some(message) = read_message(&mut reader)? {
         let method = message.get("method").and_then(Value::as_str);
@@ -328,24 +335,32 @@ fn main() -> io::Result<()> {
                     .cloned()
                     .unwrap_or_else(|| json!(""));
                 let query = query.as_str().unwrap_or_default();
-                write_message(
-                    &mut writer,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": [
-                            {
-                                "name": query,
-                                "kind": 12,
-                                "location": {
-                                    "uri": format!("file:///workspace/{query}.rs"),
-                                    "range": symbol_range()
-                                },
-                                "containerName": "crate"
-                            }
-                        ]
-                    }),
-                )?;
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": [
+                        {
+                            "name": query,
+                            "kind": 12,
+                            "location": {
+                                "uri": format!("file:///workspace/{query}.rs"),
+                                "range": symbol_range()
+                            },
+                            "containerName": "crate"
+                        }
+                    ]
+                });
+                if std::env::var_os("MOCK_REGISTRY").is_some() && query == "hold_first" {
+                    delayed_symbol = Some(response);
+                    fs::write("mock-reading", "")?;
+                    continue;
+                }
+                write_message(&mut writer, &response)?;
+                if query == "release"
+                    && let Some(first) = delayed_symbol.take()
+                {
+                    write_message(&mut writer, &first)?;
+                }
             }
             (Some("rust-analyzer/analyzerStatus"), Some(id)) => {
                 let uri = message

@@ -1,5 +1,6 @@
 //! One saved analyzer per root and a separate document view per connection and root.
 
+mod reads;
 mod reload;
 
 use super::identity::{LaunchIdentity, root_key};
@@ -14,9 +15,10 @@ use crate::lsp_client::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{RwLock, oneshot};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 
@@ -33,7 +35,7 @@ struct ClientId(u64);
 struct Registry {
     shutdown: Option<CancellationToken>,
     config: Option<Arc<WorkspaceSessionConfig>>,
-    roots: HashMap<PathBuf, Arc<AsyncMutex<Entry>>>,
+    roots: HashMap<PathBuf, Arc<RwLock<Entry>>>,
     next_client: u64,
     clients: HashMap<ClientId, Client>,
 }
@@ -48,12 +50,12 @@ struct Client {
 // waiters, only tracked documents or a failure record need a persistent queue.
 #[derive(Default)]
 struct View {
-    queue: Weak<AsyncMutex<Entry>>,
-    pinned: Option<Arc<AsyncMutex<Entry>>>,
+    queue: Weak<RwLock<Entry>>,
+    pinned: Option<Arc<RwLock<Entry>>>,
 }
 
 impl View {
-    fn reserve(&mut self) -> Arc<AsyncMutex<Entry>> {
+    fn reserve(&mut self) -> Arc<RwLock<Entry>> {
         self.queue.upgrade().unwrap_or_else(|| {
             let entry = Arc::default();
             self.queue = Arc::downgrade(&entry);
@@ -65,7 +67,7 @@ impl View {
 #[derive(Default)]
 struct Entry {
     live: Option<LiveSession>,
-    last_used: Option<Instant>,
+    last_used: Mutex<Option<Instant>>,
     failure: Option<Failure>,
     // Populated only while recovering a private analyzer.
     pending: HashMap<PathBuf, TrackedDocument>,
@@ -117,11 +119,14 @@ impl Entry {
                 return Err(last.error.clone());
             }
             if reservation.arrived < last.at + last.delay {
-                return Err(ServerError::not_ready("rust-analyzer restart delayed")
-                    .with_details(serde_json::json!({
-                        "retry_after_ms": (last.at + last.delay)
-                            .saturating_duration_since(Instant::now()).as_millis()
-                    })));
+                return Err(
+                    ServerError::not_ready("rust-analyzer restart delayed").with_details(
+                        serde_json::json!({
+                            "retry_after_ms": (last.at + last.delay)
+                                .saturating_duration_since(Instant::now()).as_millis()
+                        }),
+                    ),
+                );
             }
         }
         Ok(())
@@ -132,11 +137,14 @@ impl Entry {
             return false;
         }
         if self.live.is_none() {
-            return self.failure.as_ref().is_none_or(|failure| {
-                now.saturating_duration_since(failure.at) >= FAILURE_WINDOW
-            });
+            return self
+                .failure
+                .as_ref()
+                .is_none_or(|failure| now.saturating_duration_since(failure.at) >= FAILURE_WINDOW);
         }
         self.last_used
+            .lock()
+            .expect("usage poisoned")
             .is_none_or(|last| now.saturating_duration_since(last) >= limit)
     }
 
@@ -157,7 +165,9 @@ impl Entry {
             return Ok(live.session.document(path)?.is_some());
         }
         Ok(!self.pending.is_empty()
-            && self.pending.contains_key(&absolutize_path(path.to_owned())?))
+            && self
+                .pending
+                .contains_key(&absolutize_path(path.to_owned())?))
     }
 
     fn detach(&mut self) -> Option<LiveSession> {
@@ -227,6 +237,7 @@ struct LiveSession {
     settings: CargoSettings,
     session: WorkspaceSession,
     last_reload: Option<reload::Completion>,
+    read_failed: AtomicBool,
 }
 
 pub(super) enum Operation {
@@ -270,8 +281,8 @@ struct Reservation {
     root: PathBuf,
     config: Arc<WorkspaceSessionConfig>,
     shutdown: Option<CancellationToken>,
-    view: Arc<AsyncMutex<Entry>>,
-    saved: Arc<AsyncMutex<Entry>>,
+    view: Arc<RwLock<Entry>>,
+    saved: Arc<RwLock<Entry>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -310,7 +321,10 @@ impl ServerState {
         let client = {
             let mut state = registry.lock().expect("registry poisoned");
             let id = ClientId(state.next_client);
-            state.next_client = state.next_client.checked_add(1).expect("client ID exhausted");
+            state.next_client = state
+                .next_client
+                .checked_add(1)
+                .expect("client ID exhausted");
             if !state.stopping() {
                 state.clients.insert(id, Client::default());
             }
@@ -359,13 +373,13 @@ impl ServerState {
                 return;
             }
             let now = Instant::now();
-            let mut keep = |queue: &Arc<AsyncMutex<Entry>>| {
+            let mut keep = |queue: &Arc<RwLock<Entry>>| {
                 // Only reserve() can upgrade a weak queue, under this same
                 // registry lock. Never wait for an entry while holding it.
                 if Arc::strong_count(queue) != 1 {
                     return true;
                 }
-                let Ok(mut entry) = queue.try_lock() else {
+                let Ok(mut entry) = queue.try_write() else {
                     return true;
                 };
                 if entry.live.as_ref().is_some_and(|live| !live.healthy())
@@ -481,10 +495,10 @@ impl ServerState {
             _ => Operation::Workspace(operation),
         };
         let reservation = self.reserve(root.as_ref(), self.config()?, Instant::now())?;
-        let mut view = reservation.view.blocking_lock();
+        let mut view = reservation.view.blocking_write();
         let mut saved = request
             .uses_saved(&view)
-            .then(|| reservation.saved.blocking_lock());
+            .then(|| reservation.saved.blocking_write());
         self.route(
             &reservation,
             &mut view,
@@ -527,6 +541,15 @@ impl ServerState {
         self.run_queued(root, Operation::Reload, |_| Ok(())).await
     }
 
+    async fn reserve_async(self: &Arc<Self>, root: PathBuf) -> Result<Reservation, ServerError> {
+        let state = self.clone();
+        let config = self.config()?;
+        let arrived = Instant::now();
+        task::spawn_blocking(move || state.reserve(&root, config, arrived))
+            .await
+            .map_err(|_| ServerError::internal("workspace reservation failed"))?
+    }
+
     async fn run_queued<T, F>(
         self: &Arc<Self>,
         root: PathBuf,
@@ -537,21 +560,16 @@ impl ServerState {
         T: Send + 'static,
         F: FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
-        let state = self.clone();
-        let config = self.config()?;
         let operation = request.name();
         let failed =
             || ServerError::internal("workspace operation task failed").with_operation(operation);
-        let arrived = Instant::now();
-        let reservation = task::spawn_blocking(move || state.reserve(&root, config, arrived))
-            .await
-            .map_err(|_| failed())??;
+        let reservation = self.reserve_async(root).await?;
 
         // Always take the client queue first. Only saved work needs the shared
         // queue. Cancelling a waiter drops its guards without occupying a worker.
-        let mut view = reservation.view.clone().lock_owned().await;
+        let mut view = reservation.view.clone().write_owned().await;
         let mut saved = if request.uses_saved(&view) {
-            Some(reservation.saved.clone().lock_owned().await)
+            Some(reservation.saved.clone().write_owned().await)
         } else {
             None
         };
@@ -607,8 +625,17 @@ impl ServerState {
         if entry.live.as_ref().is_some_and(|live| !live.healthy()) {
             // An exit between calls can be recovered before dispatch. Repeated
             // short-lived launches must not turn a queue into a restart loop.
+            let during_read = entry
+                .live
+                .as_ref()
+                .is_some_and(|s| s.read_failed.load(Ordering::Acquire));
             let error = entry.failed(reservation, SessionError::Disconnected.into());
-            if entry.failure.as_ref().is_some_and(|f| f.delay > Duration::from_secs(1)) {
+            if during_read
+                || entry
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.delay > Duration::from_secs(1))
+            {
                 return Err(error);
             }
         } else {
@@ -665,7 +692,7 @@ impl ServerState {
                 view.pinned = pin.then(|| reservation.view.clone());
             }
         }
-        entry.last_used = Some(Instant::now());
+        entry.touch();
         result
     }
 
@@ -756,7 +783,11 @@ impl Registry {
         }
     }
 
-    fn check(&mut self, id: ClientId, reservation: &Reservation) -> Result<&mut Client, ServerError> {
+    fn check(
+        &mut self,
+        id: ClientId,
+        reservation: &Reservation,
+    ) -> Result<&mut Client, ServerError> {
         self.check_config(&reservation.config)?;
         self.client(id)
     }
@@ -770,7 +801,9 @@ impl Drop for LiveSession {
 
 impl LiveSession {
     fn healthy(&self) -> bool {
-        self.session.phase() == WorkspaceSessionPhase::Ready && !self.session.is_disconnected()
+        !self.read_failed.load(Ordering::Acquire)
+            && self.session.phase() == WorkspaceSessionPhase::Ready
+            && !self.session.is_disconnected()
     }
 
     fn start(
@@ -800,6 +833,7 @@ impl LiveSession {
             settings,
             session,
             last_reload: None,
+            read_failed: AtomicBool::new(false),
         })
     }
 }

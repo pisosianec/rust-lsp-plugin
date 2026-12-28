@@ -20,6 +20,12 @@ first open can leave its process to a queued open without applying its own
 text. A dispatched edit can finish after cancellation. Its cancellation
 error marks the outcome as unknown and disables automatic retry advice.
 
+MCP navigation and rename previews can run concurrently on one ready
+analyzer, including calls from one connection. Each response travels to
+its original request ID. A fair read/write lock protects the selected
+workspace and client view until the response arrives. Edits, explicit
+refreshes, recovery and arbitrary mutable registry callbacks are exclusive.
+
 `RustAnalyzerMcpServer::new()` creates a registry and its first client.
 Use `new_client()` for each additional transport and `serve_connection`
 to bind its lifetime. Copies of `state()` refer to the same connection.

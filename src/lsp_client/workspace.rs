@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -64,7 +65,10 @@ impl CargoSettings {
 
     fn apply(&self, cargo: &mut Value) {
         let extra_args = self.analysis_profile.then(|| json!([ANALYSIS_PROFILE_ARG]));
-        for (key, value) in [("features", self.features.clone()), ("extraArgs", extra_args)] {
+        for (key, value) in [
+            ("features", self.features.clone()),
+            ("extraArgs", extra_args),
+        ] {
             if let Some(value) = value {
                 cargo[key] = value;
             } else if let Some(options) = cargo.as_object_mut() {
@@ -333,7 +337,7 @@ impl WorkspaceSessionBuilder {
 
         Ok(WorkspaceSession {
             session,
-            events,
+            events: Mutex::new(events),
             buffered_events: VecDeque::new(),
             phase: WorkspaceSessionPhase::PreInitialize,
             workspace_root,
@@ -357,7 +361,7 @@ impl WorkspaceSessionBuilder {
 /// Workspace-scoped rust-analyzer session that owns the initialization lifecycle.
 pub struct WorkspaceSession {
     session: Session,
-    events: Receiver<SessionEvent>,
+    events: Mutex<Receiver<SessionEvent>>,
     buffered_events: VecDeque<SessionEvent>,
     phase: WorkspaceSessionPhase,
     workspace_root: PathBuf,
@@ -497,7 +501,9 @@ impl WorkspaceSession {
         let result: Result<(), WorkspaceSessionError> = (|| {
             let params = self.initialize_params();
             let response = match timeout {
-                Some(limit) => self.session.request_with_timeout("initialize", params, limit)?,
+                Some(limit) => self
+                    .session
+                    .request_with_timeout("initialize", params, limit)?,
                 None => self.session.request("initialize", params)?,
             };
             let initialize_result: InitializeResult =
@@ -515,7 +521,9 @@ impl WorkspaceSession {
             loop {
                 // Continuous startup events must not keep a shared launch pending forever.
                 let wait = match timeout {
-                    Some(limit) => self.ready_timeout.min(limit.saturating_sub(started.elapsed())),
+                    Some(limit) => self
+                        .ready_timeout
+                        .min(limit.saturating_sub(started.elapsed())),
                     None => self.ready_timeout,
                 };
                 if wait.is_zero() && timeout.is_some() {
@@ -1124,19 +1132,27 @@ impl WorkspaceSession {
     // A ready daemon has no next_event caller. Answer any pending control
     // requests before reuse, without carrying background progress into a new
     // explicit reload. Limit work even if the analyzer keeps sending events.
-    pub(crate) fn drain_background_events(&mut self) -> Result<(), SessionError> {
+    pub(crate) fn drain_background_events(&self) -> Result<(), SessionError> {
         if !self.session.supervised() {
             return Ok(());
         }
+        let events = self.events.lock().expect("workspace events poisoned");
         for _ in 0..HOST_EVENT_LIMIT {
-            let Ok(event) = self.events.try_recv() else {
+            let Ok(event) = events.try_recv() else {
                 break;
             };
-            if matches!(event, SessionEvent::ServerRequest(_)) {
-                self.handle_loading_event(event)?;
+            if let SessionEvent::ServerRequest(request) = event {
+                // Background progress tokens never participate in an explicit refresh.
+                let result = match request.method.as_str() {
+                    "workspace/configuration" => {
+                        configuration_response(&self.workspace_configuration, Some(&request.params))
+                    }
+                    "window/workDoneProgress/create" => Value::Null,
+                    _ => continue,
+                };
+                self.session.respond(request.id, result)?;
             }
         }
-        self.registered_progress_tokens.clear();
         Ok(())
     }
 
@@ -1253,7 +1269,8 @@ impl WorkspaceSession {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<SessionEvent>, WorkspaceSessionError> {
-        match self.session.receive(&self.events, Some(timeout)) {
+        let events = self.events.get_mut().expect("workspace events poisoned");
+        match self.session.receive(events, Some(timeout)) {
             Ok(event) => Ok(Some(event)),
             Err(RecvTimeoutError::Timeout) if self.session.is_terminated() => {
                 Err(SessionError::Disconnected.into())
