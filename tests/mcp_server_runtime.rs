@@ -79,6 +79,16 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
     tool_names.sort_unstable();
 
     let mut expected = vec![
+        "batch",
+        "implementations",
+        "type_definitions",
+        "document_symbols",
+        "call_hierarchy",
+        "expand_macro",
+        "related_tests",
+        "view_crate_graph",
+        "view_hir",
+        "view_mir",
         "definitions",
         "analyzer_status",
         "warm_workspace",
@@ -97,6 +107,35 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
     ];
     expected.sort_unstable();
     assert_eq!(tool_names, expected);
+    for tool in tools {
+        if matches!(
+            tool["name"].as_str(),
+            Some(
+                "hover"
+                    | "definitions"
+                    | "analyzer_status"
+                    | "references"
+                    | "view_syntax_tree"
+                    | "workspace_symbols"
+            )
+        ) {
+            assert!(
+                tool["outputSchema"]["properties"]["data"].is_object(),
+                "{}",
+                tool["name"]
+            );
+        }
+        if tool["name"] == "references" {
+            assert!(tool["outputSchema"]["properties"]["page"].is_object());
+        }
+        let props = &tool["inputSchema"]["properties"];
+        if tool["name"] != "analyzer_metrics" {
+            assert!(props["workspace_root"].is_object(), "{}", tool["name"]);
+        }
+        if tool["name"] == "hover" {
+            assert!(props["range"].is_object() && props["position"].is_object());
+        }
+    }
     assert!(
         child.try_wait()?.is_none(),
         "server exited before stdio closed"

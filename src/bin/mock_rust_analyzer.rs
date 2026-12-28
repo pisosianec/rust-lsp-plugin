@@ -105,6 +105,11 @@ fn main() -> io::Result<()> {
                                     "triggerCharacters": [".", ":"]
                                 },
                                 "definitionProvider": true,
+                                "typeDefinitionProvider": true,
+                                "implementationProvider": true,
+                                "experimental": {"hoverRange": true, "ssr": true},
+                                "codeActionProvider": {"resolveProvider": true},
+                                "diagnosticProvider": {"interFileDependencies":true,"workspaceDiagnostics":false},
                                 "documentSymbolProvider": true,
                                 "hoverProvider": true,
                                 "positionEncoding": "utf-8",
@@ -187,7 +192,14 @@ fn main() -> io::Result<()> {
                     }),
                 )?;
             }
-            (Some("textDocument/definition"), Some(id)) => {
+            (
+                Some(
+                    "textDocument/definition"
+                    | "textDocument/typeDefinition"
+                    | "textDocument/implementation",
+                ),
+                Some(id),
+            ) => {
                 let uri = text_document_uri(&message);
                 write_message(
                     &mut writer,
@@ -530,6 +542,23 @@ fn main() -> io::Result<()> {
                         "result": format!("syntax tree for {uri}")
                     }),
                 )?;
+            }
+            (Some("rust-analyzer/viewFileText"), Some(id)) => {
+                let uri = message["params"]["uri"].as_str().unwrap();
+                let text = open_documents
+                    .get(uri)
+                    .and_then(|doc| doc["text"].as_str())
+                    .unwrap_or(
+                        "fn answer() -> u32 {\n    42\n}\n\nfn main() {\n    answer();\n}\n",
+                    );
+                write_message(
+                    &mut writer,
+                    &json!({"jsonrpc":"2.0","id":id,"result":text.replace("\r\n","\n")}),
+                )?;
+            }
+            (Some("rust-analyzer/viewCrateGraph"), Some(id)) => {
+                let dot = "digraph rust_analyzer_crate_graph {\n    _0[label=\"app\"][shape=\"box\"];\n    _1[label=\"base\"][shape=\"box\"];\n    _0 -> _1[label=\"\"];\n}\n";
+                write_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"result":dot}))?;
             }
             (Some("rust-analyzer/viewHir"), Some(id)) => {
                 write_message(

@@ -2,7 +2,11 @@
 
 mod cargo_settings;
 mod error;
+mod extensions;
 mod identity;
+mod inspect;
+mod navigation;
+mod query;
 mod registry;
 mod schema;
 
@@ -191,11 +195,26 @@ impl Default for RustAnalyzerMcpServer {
 }
 
 impl RustAnalyzerMcpServer {
+    fn routes() -> ToolRouter<Self> {
+        let mut routes = Self::tool_router()
+            + Self::extensions_router()
+            + Self::navigation_router()
+            + Self::inspect_router();
+        // rmcp repeats nested documentation in every tool. Retain the schema
+        // constraints and input guidance, omit redundant output prose.
+        for route in routes.map.values_mut() {
+            if let Some(schema) = &mut route.attr.output_schema {
+                schema::compact_output(Arc::make_mut(schema));
+            }
+        }
+        routes
+    }
+
     /// Creates a server with empty runtime state and an extendable tool router.
     pub fn new() -> Self {
         Self {
             state: Arc::new(ServerState::default()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::routes(),
         }
     }
 
@@ -208,7 +227,7 @@ impl RustAnalyzerMcpServer {
     fn for_host(shutdown: HostShutdown) -> Self {
         Self {
             state: Arc::new(ServerState::with_shutdown(shutdown)),
-            tool_router: Self::tool_router(),
+            tool_router: Self::routes(),
         }
     }
 
@@ -699,196 +718,6 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        name = "hover",
-        description = "Inspect hover information for a symbol in a workspace document. Works on saved files without open_document; use open_document only to analyze unsaved or in-memory content.",
-        annotations(
-            title = "Hover",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn hover(
-        &self,
-        params: Parameters<DocumentPositionInput>,
-    ) -> Result<Json<ReadOnlyToolResult<Option<HoverSummary>>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
-        let position = to_lsp_position(params.position);
-        let result = self
-            .read_workspace(workspace_root, "hover", move |session| {
-                session.hover(&document_path, position)
-            })
-            .await?;
-
-        Ok(Json(ReadOnlyToolResult {
-            data: result.map(normalize_hover),
-            execution: Default::default(),
-        }))
-    }
-
-    #[tool(
-        name = "definitions",
-        description = "Resolve definition locations for a symbol in a workspace document. Works on saved files without open_document; use open_document only to analyze unsaved or in-memory content.",
-        annotations(
-            title = "Definitions",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn definitions(
-        &self,
-        params: Parameters<DocumentPositionInput>,
-    ) -> Result<Json<ReadOnlyToolResult<Vec<DocumentLocation>>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
-        let position = to_lsp_position(params.position);
-        let result = self
-            .read_workspace(workspace_root, "definitions", move |session| {
-                session.goto_definition(&document_path, position)
-            })
-            .await?;
-
-        Ok(Json(ReadOnlyToolResult {
-            data: normalize_definitions(result),
-            execution: Default::default(),
-        }))
-    }
-
-    #[tool(
-        name = "references",
-        description = "List references for a symbol in a workspace document. Works on saved files without open_document; use open_document only to analyze unsaved or in-memory content.",
-        annotations(
-            title = "References",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn references(
-        &self,
-        params: Parameters<DocumentPositionInput>,
-    ) -> Result<Json<ReadOnlyToolResult<Vec<DocumentLocation>>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
-        let position = to_lsp_position(params.position);
-        let result: Option<Vec<lsp_types::Location>> = self
-            .read_workspace(workspace_root, "references", move |session| {
-                session.references(&document_path, position, true)
-            })
-            .await?;
-
-        Ok(Json(ReadOnlyToolResult {
-            data: result
-                .unwrap_or_default()
-                .into_iter()
-                .map(normalize_location)
-                .collect(),
-            execution: Default::default(),
-        }))
-    }
-
-    #[tool(
-        name = "workspace_symbols",
-        description = "Search for symbols in a registered workspace root.",
-        annotations(
-            title = "Workspace Symbols",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn workspace_symbols(
-        &self,
-        params: Parameters<WorkspaceQueryInput>,
-    ) -> Result<Json<ReadOnlyToolResult<Vec<SymbolSummary>>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let query = params.query;
-        let result = self
-            .read_workspace(workspace_root, "workspace_symbols", move |session| {
-                session.workspace_symbols(query)
-            })
-            .await?;
-
-        Ok(Json(ReadOnlyToolResult {
-            data: normalize_workspace_symbols(result),
-            execution: Default::default(),
-        }))
-    }
-
-    #[tool(
-        name = "analyzer_status",
-        description = "Read the rust-analyzer status string for a document or workspace.",
-        annotations(
-            title = "Analyzer Status",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn analyzer_status(
-        &self,
-        params: Parameters<AnalyzerStatusInput>,
-    ) -> Result<Json<ReadOnlyToolResult<AnalyzerStatusSummary>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = params
-            .document_path
-            .map(checked_document_path)
-            .transpose()?;
-        let status = self
-            .read_workspace(workspace_root, "analyzer_status", move |session| {
-                session.analyzer_status(document_path.as_ref())
-            })
-            .await?;
-
-        Ok(Json(ReadOnlyToolResult {
-            data: AnalyzerStatusSummary { status },
-            execution: Default::default(),
-        }))
-    }
-
-    #[tool(
-        name = "view_syntax_tree",
-        description = "Inspect the syntax tree for a document in a registered workspace root.",
-        annotations(
-            title = "Syntax Tree",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn view_syntax_tree(
-        &self,
-        params: Parameters<DocumentInput>,
-    ) -> Result<Json<ReadOnlyToolResult<SyntaxTreeSummary>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
-        let tree = self
-            .read_workspace(workspace_root, "view_syntax_tree", move |session| {
-                session.view_syntax_tree(&document_path)
-            })
-            .await?;
-
-        Ok(Json(ReadOnlyToolResult {
-            data: SyntaxTreeSummary { tree },
-            execution: Default::default(),
-        }))
-    }
-
-    #[tool(
         name = "open_document",
         description = "Open an in-memory document for this connection. All tools for this workspace see the private buffers until closed. Saved files need no open_document call.",
         annotations(
@@ -1050,23 +879,26 @@ impl RustAnalyzerMcpServer {
         let document_path = checked_document_path(params.document_path)?;
         let position = to_lsp_position(params.position);
         let new_name = params.new_name;
-        let (summary, edit) = self
-            .read_workspace(workspace_root, "rename_symbol", move |session| {
-                let workspace_edit = session.rename(&document_path, position, &new_name)?;
-                Ok((
-                    RenameSummary {
-                        new_name: new_name.clone(),
-                    },
-                    workspace_edit,
-                ))
-            })
-            .await?;
-
-        Ok(Json(MutatingToolResult {
-            data: summary,
-            execution: Default::default(),
-            workspace_edit: edit.map(normalize_workspace_edit),
-        }))
+        self.read_workspace(workspace_root, "rename_symbol", move |session| {
+            query::require(session, "renameProvider")?;
+            let edit = session.rename(&document_path, position, &new_name)?;
+            let preview = MutatingToolResult {
+                data: RenameSummary { new_name },
+                execution: Default::default(),
+                workspace_edit: edit.map(normalize_workspace_edit),
+            };
+            if serde_json::to_vec(&preview)
+                .map_err(|_| query::protocol("invalid rename preview"))?
+                .len()
+                > query::RESPONSE_BUDGET
+            {
+                return Err(query::invalid(
+                    "rename preview exceeds 512 KiB, no partial edits returned",
+                ));
+            }
+            Ok(Json(preview))
+        })
+        .await
     }
 
     #[tool(

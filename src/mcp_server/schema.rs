@@ -99,22 +99,40 @@ impl JsonSchema for TextPosition {
             "oneOf": [
                 {
                     "type": "object",
-                    "description": "Zero-based text position as an object.",
                     "properties": {
-                        "line": { "type": "integer", "minimum": 0, "description": "Zero-based line number." },
-                        "character": { "type": "integer", "minimum": 0, "description": "Zero-based UTF-8 character offset on the line." }
+                        "line": { "type": "integer", "minimum": 0 },
+                        "character": { "type": "integer", "minimum": 0, "description": "UTF-8 byte column." }
                     },
                     "required": ["line", "character"],
                     "additionalProperties": false
                 },
                 {
                     "type": "string",
-                    "description": "Zero-based text position as \"line:character\".",
+                    "description": "Zero-based line:byte.",
                     "pattern": "^\\d+:\\d+$"
                 }
             ]
         })
     }
+}
+
+pub(super) fn compact_output(schema: &mut serde_json::Map<String, serde_json::Value>) {
+    use serde_json::Value;
+    schema.retain(|key, value| {
+        if matches!(key.as_str(), "description" | "title") && value.is_string() {
+            return false;
+        }
+        match value {
+            Value::Object(object) => compact_output(object),
+            Value::Array(items) => {
+                for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                    compact_output(item);
+                }
+            }
+            _ => {}
+        }
+        true
+    });
 }
 
 impl<'de> serde::Deserialize<'de> for TextPosition {

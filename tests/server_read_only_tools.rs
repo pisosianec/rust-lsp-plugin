@@ -51,6 +51,11 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
         "workspace_symbols",
         "analyzer_status",
         "view_syntax_tree",
+        "expand_macro",
+        "related_tests",
+        "view_crate_graph",
+        "view_hir",
+        "view_mir",
         "rename_symbol",
     ];
     let read_only_tools: Vec<_> = tools
@@ -186,6 +191,97 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
             .expect("tree string")
             .contains("syntax tree for file://")
     );
+
+    let mut at = json!({
+        "workspace_root": workspace_root,
+        "document_path": file_path,
+        "position": "5:4"
+    });
+    for (id, tool, text) in [
+        (10, "view_hir", "hir debug output"),
+        (11, "view_mir", "mir debug output"),
+    ] {
+        let response = call_tool(&mut stdin, &mut stdout, id, tool, at.clone())?;
+        assert_eq!(response["structuredContent"]["data"]["text"], text);
+        assert_eq!(response["structuredContent"]["page"]["unit"], "bytes");
+    }
+
+    let tests = call_tool(&mut stdin, &mut stdout, 12, "related_tests", at.clone())?;
+    let tests = &tests["structuredContent"];
+    assert_eq!(tests["incomplete"], true);
+    assert_eq!(tests["data"][0]["label"], "cargo test related_case");
+    assert_eq!(tests["data"][0]["kind"], "cargo");
+    assert!(tests["data"][0].get("args").is_none());
+
+    let mut expand = at.clone();
+    expand["search"] = json!("_print");
+    expand["limit"] = json!(6);
+    let result = call_tool(&mut stdin, &mut stdout, 13, "expand_macro", expand.clone())?;
+    let result = &result["structuredContent"];
+    assert_eq!(result["data"]["name"], "println!");
+    assert_eq!(result["data"]["expansion"], "0: std");
+    assert_eq!(result["data"]["matched_lines"], 1);
+    assert_eq!(result["page"]["next_offset"], 6);
+    expand["offset"] = result["page"]["next_offset"].clone();
+    let next = call_tool(&mut stdin, &mut stdout, 14, "expand_macro", expand)?;
+    assert_eq!(next["structuredContent"]["data"]["expansion"], "::io::");
+
+    let graph = call_tool(
+        &mut stdin,
+        &mut stdout,
+        15,
+        "view_crate_graph",
+        json!({"workspace_root": workspace_root}),
+    )?;
+    let crates = &graph["structuredContent"]["data"]["crates"];
+    assert_eq!(crates[0], json!({"id":0, "name":"app", "dependencies":[1]}));
+    assert_eq!(crates[1]["name"], "base");
+    let dot = call_tool(
+        &mut stdin,
+        &mut stdout,
+        16,
+        "view_crate_graph",
+        json!({
+            "workspace_root": workspace_root, "format":"dot", "full":true
+        }),
+    )?;
+    assert!(
+        dot["structuredContent"]["data"]["dot"]
+            .as_str()
+            .unwrap()
+            .contains("_0 -> _1")
+    );
+
+    at["compact"] = json!(true);
+    let refs = call_tool(&mut stdin, &mut stdout, 17, "references", at.clone())?;
+    let refs = &refs["structuredContent"];
+    assert_eq!(refs["page"]["total"], 2);
+    assert_eq!(refs["data"].as_array().unwrap().len(), 1);
+    let hits = &refs["data"][0]["references"];
+    assert_eq!(hits[0]["symbol"], "answer");
+    assert_eq!(hits[1]["position"], "5:4");
+    assert_eq!(hits[1]["source"], "answer();");
+    at["limit"] = json!(1);
+    let first = call_tool(&mut stdin, &mut stdout, 18, "references", at.clone())?;
+    assert_eq!(first["structuredContent"]["page"]["next_offset"], 1);
+    at["offset"] = json!(1);
+    let last = call_tool(&mut stdin, &mut stdout, 19, "references", at)?;
+    assert_eq!(
+        last["structuredContent"]["data"][0]["references"][0],
+        hits[1]
+    );
+    assert_eq!(last["structuredContent"]["page"]["truncated"], false);
+
+    let full = call_tool(
+        &mut stdin,
+        &mut stdout,
+        20,
+        "analyzer_status",
+        json!({
+            "workspace_root":workspace_root, "full":true, "offset":7, "limit":9
+        }),
+    )?;
+    assert_eq!(full["structuredContent"]["data"]["status"], "workspace");
 
     drop(stdin);
     wait_for_exit(&mut child, Duration::from_secs(2))?;
