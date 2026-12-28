@@ -6,6 +6,7 @@ mod identity;
 mod registry;
 mod schema;
 
+use crate::lsp_client::session::HostShutdown;
 use crate::lsp_client::workspace::CargoSettings;
 use crate::lsp_client::{WorkspaceSession, WorkspaceSessionBuilder, WorkspaceSessionError};
 use lsp_types::{
@@ -138,7 +139,7 @@ impl WorkspaceSessionConfig {
         program: &Path,
         workspace_root: &Path,
         settings: CargoSettings,
-        shutdown: Option<CancellationToken>,
+        shutdown: Option<HostShutdown>,
     ) -> Result<WorkspaceSession, WorkspaceSessionError> {
         let mut builder = WorkspaceSessionBuilder::new(program, workspace_root)
             .args(&self.args)
@@ -156,7 +157,7 @@ impl WorkspaceSessionConfig {
 
         if shutdown
             .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+            .is_some_and(|host| host.token().is_cancelled())
         {
             return Err(crate::lsp_client::SessionError::Disconnected.into());
         }
@@ -201,6 +202,10 @@ impl RustAnalyzerMcpServer {
     /// Bind the entire registry to a trusted host's one-way shutdown signal.
     /// The process supervisor owns the hard deadline for blocking I/O.
     pub fn with_shutdown(shutdown: CancellationToken) -> Self {
+        Self::for_host(HostShutdown::Daemon(shutdown))
+    }
+
+    fn for_host(shutdown: HostShutdown) -> Self {
         Self {
             state: Arc::new(ServerState::with_shutdown(shutdown)),
             tool_router: Self::tool_router(),
@@ -250,6 +255,15 @@ impl RustAnalyzerMcpServer {
             .run_async(root, operation.into(), f)
             .await
             .map_err(ErrorData::from)
+    }
+
+    /// Serve a single-client host and stop background launches when stdio closes.
+    pub async fn serve_standalone(config: WorkspaceSessionConfig) -> ServerResult<()> {
+        let stop = CancellationToken::new();
+        let server = Self::for_host(HostShutdown::Standalone(stop.clone()));
+        let _shutdown = stop.drop_guard();
+        server.state.set_workspace_session_config(config);
+        server.serve_stdio().await
     }
 
     /// Starts serving MCP traffic over stdio and waits until the transport closes.

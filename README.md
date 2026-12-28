@@ -65,7 +65,9 @@ Use `new_client()` for each additional transport and `serve_connection`
 to bind its lifetime. Copies of `state()` refer to the same connection.
 Client identity is internal and independent of request IDs, MCP client
 metadata and the host's access policy. Standalone processes have separate
-registries. Compatible Windows frontends can use the same daemon.
+registries. Closing standalone stdin cancels outstanding background work.
+Compatible Windows frontends can use the same daemon, where a saved launch
+can finish after the initiating client disconnects.
 
 Use `open_document` for in-memory text. The first open starts a private
 analyzer for that connection and root. All tools on that root, including
@@ -122,7 +124,8 @@ so COM can start the host without opening a console. The MCP client supplies
 for the frontend. Running the executable directly in a terminal no longer
 attaches it to that console. Both daemon and standalone sessions start the
 analyzer or rustup proxy with [`CREATE_NO_WINDOW`](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags).
-The daemon still assigns the suspended child to its job before resuming it.
+The daemon assigns the suspended child to its job before resuming it.
+Standalone stdio supports cancellation without requiring a nested job.
 
 The daemon defaults to **25 minutes** of inactivity per saved workspace.
 This keeps the index available through short breaks between tasks. Set
@@ -184,12 +187,12 @@ pending requests 180 s. Overflow, incomplete frames, duplicate outstanding
 IDs and timeouts close the affected connection. An initialized idle chat has
 no request deadline. Supervised LSP response waits have a 60 s timeout.
 
-The daemon discards analyzer stderr and raw LSP notifications. Each
+The MCP host discards analyzer stderr and raw LSP notifications. Each
 analyzer can queue 1024 progress events and server requests in total.
-Before reuse the daemon answers queued configuration and progress creation
+Before reuse the host answers queued configuration and progress creation
 requests and discards stale progress. Overflow fails that analyzer's
 transport so the reader cannot block behind its own event queue. The
-standalone LSP client still exposes the full event stream.
+library's direct LSP client still exposes the full event stream.
 
 Before launching any analyzer the daemon joins a private unnamed Windows
 [job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)

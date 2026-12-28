@@ -8,6 +8,7 @@ use super::{
     AnalyzerMetrics, CloseDocumentSummary, LOADING_RETRY_TIMEOUT, RELOAD_WORKSPACE, ServerError,
     WarmupState, WorkspaceSessionConfig, cargo_settings, normalize_workspace_root,
 };
+use crate::lsp_client::session::HostShutdown;
 use crate::lsp_client::workspace::{CargoSettings, absolutize_path};
 use crate::lsp_client::{
     SessionError, TrackedDocument, WorkspaceLoadingState, WorkspaceSession, WorkspaceSessionError,
@@ -33,7 +34,7 @@ struct ClientId(u64);
 #[derive(Default)]
 struct Registry {
     metrics: AnalyzerMetrics,
-    shutdown: Option<CancellationToken>,
+    shutdown: Option<HostShutdown>,
     config: Option<Arc<WorkspaceSessionConfig>>,
     roots: HashMap<PathBuf, Arc<RwLock<Entry>>>,
     next_client: u64,
@@ -324,7 +325,7 @@ struct Reservation {
     arrived: Instant,
     root: PathBuf,
     config: Arc<WorkspaceSessionConfig>,
-    shutdown: Option<CancellationToken>,
+    shutdown: Option<HostShutdown>,
     view: Arc<RwLock<Entry>>,
     saved: Arc<RwLock<Entry>>,
 }
@@ -350,7 +351,7 @@ impl Drop for ServerState {
 }
 
 impl ServerState {
-    pub(super) fn with_shutdown(shutdown: CancellationToken) -> Self {
+    pub(super) fn with_shutdown(shutdown: HostShutdown) -> Self {
         Self::attach(Arc::new(Mutex::new(Registry {
             shutdown: Some(shutdown),
             ..Registry::default()
@@ -358,7 +359,10 @@ impl ServerState {
     }
 
     pub(super) fn shutdown(&self) -> Option<CancellationToken> {
-        self.registry().shutdown.clone()
+        self.registry()
+            .shutdown
+            .as_ref()
+            .map(|host| host.token().clone())
     }
 
     fn attach(registry: Arc<Mutex<Registry>>) -> Self {
@@ -899,7 +903,7 @@ impl Registry {
     fn stopping(&self) -> bool {
         self.shutdown
             .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+            .is_some_and(|host| host.token().is_cancelled())
     }
 
     fn client(&mut self, id: ClientId) -> Result<&mut Client, ServerError> {

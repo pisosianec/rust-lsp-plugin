@@ -1,7 +1,9 @@
 //! Workspace-scoped rust-analyzer session management built on top of the JSON-RPC transport.
 
 use super::rust_analyzer as ra;
-use super::session::{HOST_EVENT_LIMIT, Session, SessionBuilder, SessionError, SessionEvent};
+use super::session::{
+    HOST_EVENT_LIMIT, HostShutdown, Session, SessionBuilder, SessionError, SessionEvent,
+};
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionContext, CompletionParams, CompletionResponse,
     DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
@@ -22,7 +24,6 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Grace period after all progress tokens end before declaring the workspace truly ready.
@@ -314,7 +315,7 @@ impl WorkspaceSessionBuilder {
 
     pub(crate) fn spawn_for_host(
         self,
-        shutdown: Option<CancellationToken>,
+        shutdown: Option<HostShutdown>,
     ) -> Result<WorkspaceSession, WorkspaceSessionError> {
         let workspace_root = absolutize_path(self.workspace_root)?;
         let workspace_uri = file_uri_from_path(&workspace_root);

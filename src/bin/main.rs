@@ -30,17 +30,8 @@ fn main() -> ServerResult<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn standalone() -> ServerResult<()> {
-    let server = RustAnalyzerMcpServer::new();
-    configure(&server)?;
-    server.serve_stdio().await
-}
-
-fn configure(server: &RustAnalyzerMcpServer) -> ServerResult<()> {
-    let program = resolve_rust_analyzer()?;
-    server
-        .state()
-        .set_workspace_session_config(WorkspaceSessionConfig::new(program));
-    Ok(())
+    let config = WorkspaceSessionConfig::new(resolve_rust_analyzer()?);
+    RustAnalyzerMcpServer::serve_standalone(config).await
 }
 
 /// Resolves the rust-analyzer binary.
@@ -56,8 +47,10 @@ fn resolve_rust_analyzer() -> ServerResult<std::ffi::OsString> {
     if let Some(path) = std::env::var_os("PATH").and_then(|paths| which(&binary, &paths)) {
         Ok(path.into_os_string())
     } else {
-        Err("`rust-analyzer` not found in PATH. Install it with rustup component add rust-analyzer"
-            .into())
+        Err(
+            "`rust-analyzer` not found in PATH. Install it with rustup component add rust-analyzer"
+                .into(),
+        )
     }
 }
 

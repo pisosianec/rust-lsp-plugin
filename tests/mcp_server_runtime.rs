@@ -108,6 +108,67 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
     Ok(())
 }
 
+#[test]
+fn standalone_shutdown_interrupts_background_indexing() -> Result<(), Box<dyn Error>> {
+    let root = std::env::temp_dir().join(format!(
+        "rust-lsp-standalone-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root)?;
+    let gate = root.join("mock-hold-index");
+    std::fs::write(&gate, "")?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-lsp-plugin"))
+        .arg("--standalone")
+        .env(
+            "__RUST_LSP_PLUGIN_TEST_BIN",
+            env!("CARGO_BIN_EXE_mock_rust_analyzer"),
+        )
+        .env("MOCK_REGISTRY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    write_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {},
+                        "clientInfo": { "name": "shutdown-test", "version": "1" } }
+        }),
+    )?;
+    assert!(read_message(&mut stdout)?.unwrap()["result"].is_object());
+    write_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        }),
+    )?;
+    write_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "warm_workspace", "arguments": { "workspace_root": root } }
+        }),
+    )?;
+    let reply = read_message(&mut stdout)?.unwrap();
+    assert_eq!(reply["result"]["structuredContent"]["data"], "scheduled");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !root.join("mock-indexing").exists() {
+        assert!(Instant::now() < deadline, "indexing never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(stdin);
+    let result = wait_for_exit(&mut child, Duration::from_secs(2));
+    std::fs::remove_file(gate)?;
+    child.wait()?;
+    std::fs::remove_dir_all(root)?;
+    result
+}
+
 fn spawn_server() -> Result<Child, io::Error> {
     let binary = env!("CARGO_BIN_EXE_rust-lsp-plugin");
     Command::new(binary)

@@ -22,6 +22,42 @@ const HOST_CANCEL_INTERVAL: Duration = Duration::from_millis(25);
 const HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 pub(super) const HOST_EVENT_LIMIT: usize = 1024;
 
+// Both MCP modes cancel active waits on host exit. Only the Windows daemon
+// requires nested jobs. Standalone must also work when nesting is unavailable.
+#[derive(Clone)]
+pub(crate) enum HostShutdown {
+    Daemon(CancellationToken),
+    Standalone(CancellationToken),
+}
+
+impl HostShutdown {
+    pub(crate) fn token(&self) -> &CancellationToken {
+        match self {
+            Self::Daemon(token) | Self::Standalone(token) => token,
+        }
+    }
+
+    #[cfg(windows)]
+    fn job_token(&self) -> Option<&CancellationToken> {
+        match self {
+            Self::Daemon(token) => Some(token),
+            Self::Standalone(_) => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn standalone_cancellation_does_not_require_a_nested_job() {
+    let stop = CancellationToken::new();
+    let standalone = HostShutdown::Standalone(stop.clone());
+    let daemon = HostShutdown::Daemon(stop.clone());
+    assert!(standalone.job_token().is_none());
+    assert!(daemon.job_token().is_some());
+    stop.cancel();
+    assert!(standalone.token().is_cancelled() && daemon.token().is_cancelled());
+}
+
 fn request_id_from_outgoing(id: u64) -> Result<RequestId, SessionError> {
     let id = i32::try_from(id).map_err(|_| SessionError::Protocol("request id overflow".into()))?;
     Ok(RequestId::from(id))
@@ -163,9 +199,9 @@ impl SessionBuilder {
 
     pub(super) fn spawn_for_host(
         self,
-        host_shutdown: Option<CancellationToken>,
+        host: Option<HostShutdown>,
     ) -> Result<Session, SessionError> {
-        let supervised = host_shutdown.is_some();
+        let supervised = host.is_some();
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
@@ -186,7 +222,8 @@ impl SessionBuilder {
         }
 
         #[cfg(windows)]
-        let (mut child, job) = spawn_windows(command, host_shutdown.as_ref())?;
+        let (mut child, job) =
+            spawn_windows(command, host.as_ref().and_then(HostShutdown::job_token))?;
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(SessionError::Spawn)?;
         let stdin = child
@@ -233,7 +270,7 @@ impl SessionBuilder {
             request_timeout: self.request_timeout,
             shutdown_timeout: self.shutdown_timeout,
             shutdown_sent: AtomicBool::new(false),
-            host_shutdown,
+            host_shutdown: host.map(|h| h.token().clone()),
         })
     }
 }
@@ -278,7 +315,9 @@ fn spawn_windows(
     match unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } {
         1 => Ok((child, Some(job))),
         u32::MAX => Err(SessionError::Spawn(io::Error::last_os_error())),
-        _ => Err(SessionError::Protocol("unexpected child suspend count".into())),
+        _ => Err(SessionError::Protocol(
+            "unexpected child suspend count".into(),
+        )),
     }
 }
 
@@ -331,7 +370,7 @@ impl Session {
     }
 
     // Both initialize and ordinary requests can be waiting on a silent child.
-    // Only daemon sessions slice active waits. Idle sessions have no timer.
+    // Only MCP host sessions slice active waits. Idle sessions have no timer.
     pub(super) fn receive<T>(
         &self,
         rx: &Receiver<T>,
