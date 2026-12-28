@@ -1,0 +1,396 @@
+"""Opt-in release stdio checks. Run from the VkZ checkout, with no mock override."""
+
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import statistics
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+class Client:
+    def __init__(self, binary, root):
+        self.root = str(root.resolve())
+        env = dict(os.environ, CARGO_NET_OFFLINE="true")
+        env.pop("__RUST_LSP_PLUGIN_TEST_BIN", None)
+        self.process = subprocess.Popen(
+            [binary, "--standalone"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env=env,
+        )
+        self.sequence = 0
+        self.inbox = Queue()
+        self.reader = Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        for line in self.process.stdout:
+            self.inbox.put(line)
+        self.inbox.put(None)
+
+    def receive(self):
+        raw = self.inbox.get(timeout=130)
+        if raw is None:
+            raise EOFError("MCP closed before replying")
+        self.size = len(raw)
+        return json.loads(raw)
+
+    def __enter__(self):
+        try:
+            self.request("initialize", {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "offline-check", "version": "1"},
+            })
+            self.send("notifications/initialized", {})
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        try:
+            assert self.process.wait(timeout=20) == 0
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise
+        finally:
+            self.reader.join(timeout=2)
+            self.process.stdout.close()
+
+    def send(self, method, params, **extra):
+        self.process.stdin.write(encode(dict(jsonrpc="2.0", method=method, params=params, **extra)) + b"\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params):
+        self.sequence += 1
+        self.send(method, params, id=self.sequence)
+        reply = self.receive()
+        assert reply["id"] == self.sequence
+        if "error" in reply:
+            raise ValueError(reply["error"])
+        return reply["result"]
+
+    def call(self, tool, **args):
+        if tool != "analyzer_metrics":
+            args["workspace_root"] = self.root
+        response = self.request("tools/call", {"name": tool, "arguments": args})
+        assert not response.get("isError"), tool
+        return response["structuredContent"]
+
+
+def position(path, snippet, token):
+    text = path.read_text(encoding="utf-8")
+    prefix = text[:text.index(snippet) + snippet.index(token)]
+    return f"{prefix.count(chr(10))}:{len(prefix.split(chr(10))[-1].encode())}"
+
+
+def point(path, snippet, token):
+    return {"document_path": str(path.resolve()), "position": position(path, snippet, token)}
+
+
+def report_memory(server):
+    if os.name != "nt":
+        return
+    command = (
+        f"$serverId = {server.pid}; "
+        "Get-Process -Id $serverId | ForEach-Object { $_.WorkingSet64 }; "
+        "Get-Process -Name rust-analyzer -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Parent.Id -eq $serverId -or "
+        "($_.Parent.Name -eq 'rustup' -and $_.Parent.Parent.Id -eq $serverId) } | "
+        "ForEach-Object { $_.WorkingSet64 }"
+    )
+    out = subprocess.check_output(["pwsh", "-NoProfile", "-Command", command], text=True)
+    host, *children = [round(int(n) / 2**20, 1) for n in out.splitlines()]
+    print("working set MiB server", host, "analyzer", children or "unavailable")
+
+
+LEGACY = set("""
+    analyzer_metrics analyzer_status warm_workspace workspace_symbols view_syntax_tree
+    hover definitions references open_document change_document replace_document
+    close_document rename_symbol reload_workspace rebuild_proc_macros
+""".split())
+ADDITIONS = set("""
+    batch implementations type_definitions document_symbols call_hierarchy
+    diagnostics code_actions resolve_code_action ssr expand_macro related_tests
+    view_crate_graph view_hir view_mir
+""".split())
+
+
+def expected_impls(root):
+    auth = root / "Core/src/auth"
+    indexed = set()
+    local = set()
+    for name, target in [
+        ("fixture/network.rs", "Link"),
+        ("fixture.rs", "Fixture"),
+        ("tests/accounts.rs", "Rotator<AUTO>"),
+        ("tests.rs", "Arc<Device>"),
+        ("vk/client.rs", "Vk<T>"),
+        ("tests/accounts.rs", "Delayed"),
+        ("tests.rs", "Waiting"),
+    ]:
+        path = auth / name
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+            if line.strip().endswith(f"Provider for {target} {{"):
+                (local if line[0].isspace() else indexed).add((path, number))
+    assert len(indexed) == 5 and len(local) == 3
+    return {"fast": indexed, "extended": indexed | local}
+
+
+def measure(binary, baseline):
+    root = Path.cwd()
+    session = root / "Core/src/auth/session.rs"
+    provider = point(session, "trait Provider", "Provider")
+    cli = point(root / "WindowsCli/src/main.rs", "use vkz_core::auth::AuthError", "AuthError")
+    macro = point(root / "Core/src/music/cache/schema.rs", "diesel::table!", "table")
+    print("checkout", subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
+    with Client(binary, root) as c:
+        def bench(label, run, n=9):
+            elapsed = []
+            for _ in range(n):
+                start = time.perf_counter()
+                data = run()
+                elapsed.append((time.perf_counter() - start) * 1000)
+            sizes = len(encode(data))
+            samples = []
+            for _ in range(25):
+                start = time.perf_counter_ns()
+                encode(data)
+                samples.append((time.perf_counter_ns() - start) / 1000)
+            print(
+                label, "ms", round(statistics.median(elapsed), 2), "wire", c.size,
+                "json", sizes, "encode_us", round(statistics.median(samples), 1), flush=True,
+            )
+            return data
+
+        listing = bench("list", lambda: c.request("tools/list", {}))
+        names = {t["name"] for t in listing["tools"]}
+        expected = LEGACY if baseline else LEGACY | ADDITIONS
+        assert names == expected and len(listing["tools"]) == len(expected), names ^ expected
+        print("tools", len(names), "input bytes", sum(len(encode(t["inputSchema"])) for t in listing["tools"]))
+        hits = bench("cold", lambda: c.call("definitions", **cli), 1)
+        assert any("/core/" in x["document_path"].replace("\\", "/").lower() for x in hits["data"]), hits
+        bench("hover", lambda: c.call("hover", **provider))
+        bench("definitions", lambda: c.call("definitions", **cli))
+        refs = bench("references", lambda: c.call("references", **provider))
+        print("references", len(refs["data"]))
+        assert len(refs["data"]) == 29
+        status = dict(document_path=macro["document_path"])
+        bench("status", lambda: c.call("analyzer_status", **status))
+        items = [provider, cli] * 4
+        def individual():
+            out, size = [], 0
+            for item in items:
+                out.append(c.call("hover", **item))
+                size += c.size
+            c.size = size
+            return out
+        singles = bench("8 hover", individual)
+        report_memory(c.process)
+        if not baseline:
+            batch = bench("batch", lambda: c.call("batch", items=[dict(method="hover", **item) for item in items]))
+            assert [r["data"] for r in batch["data"]] == [r["data"] for r in singles]
+            compact = bench("compact", lambda: c.call("references", compact=True, **provider))
+            assert sum(len(f["references"]) for f in compact["data"]) == len(refs["data"])
+            bench("full", lambda: c.call("analyzer_status", full=True, **status))
+            for mode, expected_heads in expected_impls(root).items():
+                res = bench(mode, lambda: c.call("implementations", mode=mode, **provider), 3)
+                print(mode, len(res["data"]), res.get("limitations"))
+                actual = {(Path(r["document_path"]), r["range"]["start"]["line"]) for r in res["data"]}
+                assert len(res["data"]) == len(actual) and actual == expected_heads, actual ^ expected_heads
+            expansion = bench("diesel", lambda: c.call("expand_macro", **macro), 3)
+            print("expansion", expansion["page"], expansion["data"]["total_lines"])
+            assert expansion["page"]["truncated"]
+            continuation = c.call("expand_macro", offset=expansion["page"]["next_offset"], limit=65536, **macro)
+            whole = expansion["data"]["expansion"] + continuation["data"]["expansion"]
+            assert len(whole.encode()) == expansion["page"]["total"]
+            assert c.call("expand_macro", search="impl", **macro)["data"]["matched_lines"] > 0
+            assert any(row["dependencies"] for row in c.call("view_crate_graph")["data"]["crates"])
+            c.sequence += 1
+            c.send("tools/call", {"name": "implementations", "arguments": {
+                "workspace_root": c.root, "mode": "extended", **provider}}, id=c.sequence)
+            c.send("notifications/cancelled", {"requestId": c.sequence, "reason": "offline check"})
+            reply = c.receive()
+            assert reply["id"] == c.sequence and reply["error"]["code"] == -32800, reply.get("error")
+            assert c.call("definitions", **cli)["data"] == hits["data"]
+            assert c.call("analyzer_metrics")["data"]["starts"] == 1
+        print("metrics", c.call("analyzer_metrics")["data"])
+        if not baseline:
+            report_memory(c.process)
+
+
+FIXTURE = """pub trait Provider<T=()> {}
+struct A; impl Provider for A {}
+struct B; impl Provider for B {}
+struct C; impl Provider for C {}
+struct D; impl Provider for D {}
+struct E; impl<T> Provider<T> for E {}
+fn first() { struct X; impl Provider for X {} }
+fn second() { struct Y; impl crate::Provider for Y {} }
+fn third() { use crate::Provider as Alias; struct Z; impl Alias for Z {} }
+mod other { trait Provider {} struct N; impl Provider for N {} }
+fn bound<T: Provider>() {}
+trait Wrapper<T> {}
+struct F; impl<T: Provider> Wrapper<T> for F {}
+macro_rules! ignore { ($($t:tt)*) => {} }
+ignore!(impl Provider for F {});
+struct Number(i32);
+fn leaf(x: i32) -> i32 { x + 1 }
+pub fn middle() -> i32 { leaf(1) + leaf(2) }
+pub fn top() -> i32 { let café = Number(middle()); café.0 }
+#[test] fn direct() { assert_eq!(middle(), 5); }
+mod extra;
+#[cfg(any())] fn disabled() { struct Local; impl Provider for Local {} }
+"""
+
+BROKEN = """mod tools { pub struct Needed; }
+pub fn import() { let _ = Needed; }
+enum Color { Red, Blue }
+fn select(c: Color) { match c { Color::Red => () } }
+trait Runner { fn run(&self); }
+struct App;
+impl Runner for App {}
+fn bad() { let a: i32 = false; }
+"""
+
+
+def rejected(action, *kinds):
+    try:
+        action()
+    except ValueError as exc:
+        assert exc.args[0]["data"]["kind"] in kinds, exc
+        return
+    raise AssertionError("expected an MCP error")
+
+
+def fixture(binary, root):
+    (root / "Cargo.toml").write_text(
+        '[package]\nname="semantic_fixture"\nversion="0.1.0"\nedition="2024"\n[workspace]\n',
+        encoding="utf-8",
+    )
+    (root / "src").mkdir()
+    source = root / "src/lib.rs"
+    other = root / "src/extra.rs"
+    source.write_text(FIXTURE, encoding="utf-8")
+    other.write_text("fn more() -> i32 { super::leaf(3) }\n", encoding="utf-8")
+    original = source.read_bytes(), other.read_bytes()
+    doc = dict(document_path=str(source))
+    provider = point(source, "trait Provider", "Provider")
+    middle = point(source, "fn middle", "middle")
+    local = point(source, "café.0", "café")
+    with Client(binary, root) as c:
+        assert "data" in c.call("warm_workspace")
+        fast = c.call("implementations", **provider)
+        extended = c.call("implementations", mode="extended", **provider)
+        lines = [entry["range"]["start"]["line"] for entry in extended["data"]]
+        print("implementations", len(fast["data"]), lines, extended["limitations"])
+        assert len(fast["data"]) == 5 and sorted(lines) == list(range(1, 9))
+        assert extended["potentially_incomplete"]
+        symbols = c.call("workspace_symbols", query="Provider")["data"]
+        assert any(item["name"] == "Provider" for item in symbols)
+        tree = c.call("view_syntax_tree", limit=100, **doc)
+        assert tree["data"]["tree"] and tree["page"]["next_offset"] == 100
+        edges = c.call("call_hierarchy", **middle)["data"]
+        assert any(r["from"]["name"] == "top" for r in edges), edges
+        assert any(r["to"]["name"] == "leaf" and len(r["from_ranges"]) == 2 for r in edges), edges
+        assert c.call("document_symbols", limit=3, **doc)["page"]["next_offset"] == 3
+        assert c.call("type_definitions", **local)["data"][0]["range"]["start"]["line"] == 15
+        start = position(source, "café.0", "café")
+        line, col = map(int, start.split(":"))
+        span = {"start": start, "end": f"{line}:{col+7}"}
+        hover = c.call("hover", range=span, **doc)
+        assert "i32" in hover["data"]["contents"]["value"], hover
+        rejected(lambda: c.call("hover", range=dict(span, end=f"{line}:{col+4}"), **doc), "invalid_input")
+        mixed = c.call("batch", items=[
+            dict(method="hover", range=span, **doc),
+            dict(method="definitions", **local),
+            dict(method="type_definitions", **local),
+        ])["data"]
+        assert mixed[0]["data"] == hover["data"] and mixed[1]["data"] and mixed[2]["data"]
+        rejected(lambda: c.call("batch", items=[dict(method="hover", **local)] * 33), "invalid_input")
+        for method in ("view_hir", "view_mir"):
+            result = c.call(method, **point(source, "leaf(1)", "leaf"))["data"]["text"]
+            assert "leaf" in result, result[:250]
+        tests = c.call("related_tests", **middle)["data"]
+        assert any("direct" in t["label"] and t["location"] for t in tests), tests
+        assert "digraph" in c.call("view_crate_graph", format="dot")["data"]["dot"]
+        print("navigation, UTF-8, related tests and IR passed")
+        clean = c.call("diagnostics", **doc)["data"]
+        assert clean["reliable"] and clean["errors"] == 0, clean
+        rename = c.call("rename_symbol", new_name="renamed_middle", **middle)
+        assert rename["workspace_edit"]["changes"]
+        ssr = dict(query="leaf($x) ==>> leaf($x + 1)", **middle)
+        assert not c.call("ssr", parse_only=True, **ssr)["data"]["items"]
+        preview = c.call("ssr", **ssr)["data"]
+        print("SSR", len(preview["items"]))
+        assert preview["preview_only"] and len({e["document_path"] for e in preview["items"]}) == 2, preview
+        first = c.call("ssr", limit=1, **ssr)
+        rest = c.call("ssr", offset=first["page"]["next_offset"], **ssr)
+        assert first["data"]["preview_id"] == rest["data"]["preview_id"] == preview["preview_id"]
+        assert first["data"]["items"] + rest["data"]["items"] == preview["items"]
+        selected_call = next(e for e in preview["items"] if Path(e["document_path"]) == source)
+        one = c.call("ssr", selections=[selected_call["range"]], **ssr)
+        assert one["data"]["items"] == [selected_call], one
+        rejected(lambda: c.call("ssr", selections=[{"start":"1:0", "end":"1:0"}], **ssr), "invalid_input")
+        assert c.call("open_document", text=BROKEN, **doc)["data"]["version"] == 0
+        report = c.call("diagnostics", expected_version=0, severity="error", **doc)["data"]
+        print("buffer", report["reliable"], [(i["code"], i["message"][:60]) for i in report["items"]])
+        assert report["reliable"] and report["errors"] and report["version"] == 0, report
+        code = next(i["code"] for i in report["items"] if i["code"])
+        filtered = c.call("diagnostics", code=code, severity="error", **doc)["data"]["items"]
+        assert filtered and all(i["code"] == code and i["severity"] == "error" for i in filtered)
+        for line, token, title in [
+            (1, "Needed", "Import"),
+            (3, "match", "match"),
+            (6, "Runner", "missing members"),
+            (2, "Color", "explicit enum discriminants"),
+        ]:
+            cursor = f"{line}:{BROKEN.splitlines()[line].index(token)}"
+            arguments = dict(range={"start":cursor, "end":cursor}, **doc)
+            actions = c.call("code_actions", expected_version=0, **arguments)["data"]["items"]
+            print(token, [a["title"] for a in actions][:15])
+            selected = next(
+                (a for a in actions if title.lower() in a["title"].lower() and "action_id" in a),
+                None,
+            )
+            assert selected and selected["lazy"], actions
+            resolve = dict(action_id=selected["action_id"], **arguments)
+            edits = c.call("resolve_code_action", **resolve)["data"]
+            assert edits["preview_only"] and edits["items"] and edits["version"] == 0, edits
+        assert c.call("replace_document", text=FIXTURE, **doc)["data"]["version"] == 1
+        rejected(lambda: c.call("resolve_code_action", **resolve), "invalid_input", "not_ready")
+        rejected(lambda: c.call("diagnostics", expected_version=0, **doc), "invalid_input", "not_ready")
+        fixed = c.call("diagnostics", expected_version=1, **doc)["data"]
+        assert fixed["reliable"] and fixed["errors"] == 0, fixed
+        changed = c.call("change_document", text=BROKEN, version=2, **doc)
+        assert changed["data"]["version"] == 2
+        assert c.call("diagnostics", expected_version=2, **doc)["data"]["errors"]
+        c.call("close_document", **doc)
+        assert c.call("diagnostics", **doc)["data"]["source"] == "saved"
+        assert c.call("rebuild_proc_macros")["data"] is None
+        assert c.call("reload_workspace")["data"] is None
+        assert original == (source.read_bytes(), other.read_bytes())
+        print("diagnostics, stale checks and read-only previews passed")
+    (root / "rust-analyzer.toml").write_text("[diagnostics]\nenable = false\n", encoding="utf-8")
+    with Client(binary, root) as c:
+        disabled = c.call("diagnostics", **doc)["data"]
+        assert not disabled["reliable"], disabled
+        print("disabled diagnostics correctly reported incomplete")
+
+
+if __name__ == "__main__":
+    print(subprocess.check_output(["rust-analyzer", "--version"], text=True).strip())
+    if "--fixture" in sys.argv:
+        with tempfile.TemporaryDirectory(prefix="rust-lsp-real-") as path:
+            fixture(sys.argv[1], Path(path))
+    else:
+        measure(sys.argv[1], "--baseline" in sys.argv)

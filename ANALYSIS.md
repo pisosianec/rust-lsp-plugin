@@ -1,0 +1,136 @@
+# Semantic queries and safe previews
+
+Use the [session lifecycle](README.md#in-process-sessions) and
+[absolute paths](README.md#navigation-on-windows). A point is a zero-based
+UTF-8 byte column and line, expressed as `"line:byte"` or as a
+`{line, character}` object. Ranges have inclusive `start` and exclusive
+`end`. Use points on identifier tokens. The analyzer can clamp out-of-line
+point columns. Expression selections and preview ranges are checked against
+UTF-8 boundaries.
+
+## Choosing a tool
+
+| Question | Call and result |
+|---|---|
+| Where is a symbol or its type defined? | `definitions` and `type_definitions` return file locations. |
+| What is this expression? | Give `hover` either `position` or a nonempty `range`. |
+| What do several points resolve to? | `batch` accepts 1–32 mixed queries under one workspace root. Each has a method, document path, position or hover range, and optional page. Results follow input order. Any failure fails the batch. |
+| What does a file contain? | `document_symbols` returns a flat outline with name selection, full range and, when available, depth, detail and parent. |
+| Who calls this and what does it call? | `call_hierarchy` accepts `incoming`, `outgoing` or the default `both` as direction. Each edge contains caller, callee and call sites in the caller. Up to eight prepared roots, indicated by `roots_truncated`. Long site lists continue in groups of 64. |
+| Where is it referenced? | `references` includes the declaration. Set `compact: true` for file groups, enclosing symbols and source lines. Paging counts hits, with at most 100 hits and 16 files. Each snippet flags truncation. Grouping requires extra requests per file. |
+| What implements this? | Start with `implementations` in default `fast` mode. For local implementations, set `mode: "extended"`. Inspect `limitations` even when the page is complete. |
+| What did the macro generate? | `expand_macro` returns the macro name and an expansion page, or null. Optional case-sensitive literal `search` filters lines and prefixes their original zero-based numbers. Offsets then address that filtered text. |
+| What tests reference the point? | `related_tests` returns static candidates with labels, kinds and available locations. It can miss indirect or generated calls. No tests run. |
+| Which crates depend on which? | `view_crate_graph` returns crates and outgoing dependency IDs. Use IDs within the same graph since names can repeat. `full: true` includes external crates. `format: "dot"` returns the original graph, including on unknown DOT dialects. |
+| How did the analyzer lower this code? | `view_hir` and `view_mir` return text. Point inside a function body. A non-lowerable position can return an explanatory string. |
+| What is the analyzer doing? | `analyzer_status` keeps the status string and summarizes settings by default. `full: true` returns the detailed report, which can include environment and build paths. Keep it private. |
+
+Example batch arguments
+
+```json
+{
+  "workspace_root": "D:/demo",
+  "items": [
+    {"method":"hover","document_path":"D:/demo/src/lib.rs","range":{"start":"4:8","end":"4:17"}},
+    {"method":"definitions","document_path":"D:/demo/src/main.rs","position":"7:12"},
+    {"method":"type_definitions","document_path":"D:/demo/src/lib.rs","position":"4:8"}
+  ]
+}
+```
+
+### Extended implementation search
+
+On [rust-analyzer 1.100.1](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/src/tools/rust-analyzer/crates/hir/src/lib.rs#L3841-L3859)
+the trait lookup checks the crate indexes and the trait's own block. Other
+[block indexes](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/src/tools/rust-analyzer/crates/hir-ty/src/method_resolution.rs#L697-L715)
+can contain local implementations. The extended pass keeps the standard
+locations, inspects syntax trees in the declaration and reference files and
+checks the identity of the outer trait or nominal type path. It considers
+aliased paths even when the alias use is missing from references. Generic
+arguments, bounds and macro token trees do not supply implementation heads.
+A reverse lookup checks attributed candidates. Overlapping native and extra
+targets are deduplicated by implementation or receiver range.
+
+This is a conservative supplement. Macro expansions, unresolved code,
+inactive configurations, wrapped receivers, alias chains, files reached only
+through re-exports, ambiguous declarations and unfamiliar syntax trees can
+leave omissions. Search bounds are 64 files, 8 MiB per tree, 64 MiB in total
+and 256 candidate checks. A complete page does not imply complete semantic
+coverage.
+
+## Diagnostics and refactoring
+
+* `diagnostics` pulls a full native report for the requested file. Read
+  `data.reliable` and `incomplete_reason` first. Only infer absence of reported
+  errors when the result is reliable and `data.errors` is zero. The count
+  precedes filtering. Filter with `severity` (error, warning, information or
+  hint) and exact string `code`. Set `related: false` to omit related documents
+  and messages. The server can disable individual checks.
+* Supply `expected_version` to require a particular private buffer version for
+  diagnostics, assists or SSR. Saved files have a null version. A mismatched
+  snapshot, stale version, cancelled request, health transition, incomplete
+  report or missing local crate cannot establish a clean result. Status
+  interpretation is conservative for unknown server formats. The analyzer
+  [can return identical empty reports](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/src/tools/rust-analyzer/crates/rust-analyzer/src/handlers/request.rs#L508-L584)
+  in several of these states.
+* `code_actions` takes a range. Use equal endpoints at a cursor. To preview an
+  action, pass the same arguments and its `action_id` to `resolve_code_action`.
+  The server relists current candidates, checks the source and action identity
+  and resolves a lazy edit when necessary. Disabled or command-only actions
+  have no usable ID. No executable command or opaque input is accepted.
+* `ssr` takes a position and a structural rule such as
+  `leaf($x) ==>> leaf($x + 1)`. Use `parse_only: true` to validate syntax.
+  Restrict the search with nonempty disjoint `selections` in that document.
+  Omitting selections requests workspace-wide search. Maximum 256 selections
+  and 16 KiB of query text.
+* Both previews validate the entire edit before pagination. Inspect every
+  page, require an unchanged `preview_id` and recheck target contents before
+  applying manually. Additional saved targets have no LSP versions. The
+  server checks text and modification timestamps. These checks cannot make
+  external writes atomic. Snippets, annotations, resource operations,
+  ambiguous document sequences, invalid boundaries and overlaps fail closed.
+  Preview limits are 64 files, 8,192 edits and 4 MiB of paths and replacement
+  text. Saved snapshots are limited to 8 MiB per document. Legacy
+  `rename_symbol` keeps its separate complete workspace-edit response and
+  rejects an oversized preview. All operations leave files and buffers alone.
+
+Pull reports exclude explicit compiler checks. The analyzer's
+[runFlycheck notification](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/src/tools/rust-analyzer/crates/rust-analyzer/src/lsp/ext.rs#L386-L417)
+has no request-correlated final report. Use the host's existing offline
+Cargo and Clippy workflow. See [Cargo settings](README.md#workspace-cargo-settings).
+
+## Limits and failures
+
+Paged payloads have `data`, `execution` and `page`. Use the same arguments
+and set `offset` to `page.next_offset` while `page.truncated` is true.
+Complete short legacy calls can omit page metadata. `limit` is in items
+(default 100, maximum 500, 128 KiB per collection) or UTF-8 bytes (default
+16 KiB, maximum 64 KiB, full status defaults to 64 KiB). A text page ends
+at a character boundary. Oversized indivisible items return errors.
+Pages recompute results on the selected analyzer. Restart paging if inputs
+change. The batch limit is 384 KiB and the structured query response limit
+is 512 KiB before MCP's text copy. The supervised LSP reader rejects frames
+over 32 MiB or headers over 16 KiB and retires the transport.
+
+Reads share a view for all dependent lookups. Cancellation drops the current
+wait and sends `$/cancelRequest` for its own outstanding request. The total
+read budget is the admission interval plus 60 seconds. No tool retries or
+replays the operation. Standard providers and advertised experiments are
+checked first. Some [extensions](https://rust-analyzer.github.io/book/contributing/lsp-extensions.html)
+lack advertisements. An unavailable method returns `capability_unsupported`.
+Stale analyses return `not_ready` or an explicit incomplete result. Invalid
+inputs, cancellation and timeouts remain distinct from empty data.
+
+## Proposed rust-lsp skill additions
+
+After the navigation workflow, link to this page and add the following
+selection guidance.
+
+> For several independent lookups on one root, use a mixed batch. Choose
+> call hierarchy for actual calls and compact references for surrounding code.
+> Check extended implementations before concluding that no local impl exists.
+> Search a macro expansion before paging its full text. Treat related tests
+> as candidates. Inspect reliability, version and all preview pages before
+> drawing conclusions or changing source. Discard stale previews.
+
+Keep existing setup and document lifecycle guidance in the installed skill.

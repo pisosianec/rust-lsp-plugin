@@ -698,7 +698,7 @@ impl Connection {
     async fn receive(&mut self) -> Value {
         use tokio::io::AsyncBufReadExt;
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), self.io.read_line(&mut line))
+        tokio::time::timeout(Duration::from_secs(60), self.io.read_line(&mut line))
             .await
             .expect("MCP response timeout")
             .unwrap();
@@ -1296,6 +1296,122 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
     );
     a.disconnect().await;
     drop((retained, host));
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_dispatched_reads_leaves_the_same_session_usable() -> Result<(), Box<dyn Error>>
+{
+    let root = create_temp_workspace("cancel-active");
+    let host = configured_server();
+    let mut a = Connection::connect(host.new_client()).await;
+    let mut b = Connection::connect(host.new_client()).await;
+    let query = |name: &str| json!({"workspace_root":root,"query":name});
+    let id = a.begin("workspace_symbols", query("hold_first")).await;
+    wait_for_file(&root.join("mock-reading")).await;
+    a.send(json!({"jsonrpc":"2.0", "method":"notifications/cancelled",
+        "params":{"requestId":id,"reason":"test"}}))
+        .await;
+    let reply = a.receive().await;
+    assert_eq!(reply["error"]["code"], -32800);
+    // This exclusive callback cannot run until the cancelled read releases
+    // its view. No LSP response for the held request has been sent yet.
+    let state = host.state();
+    let path = root.clone();
+    let observed = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || {
+            state.with_workspace_session(&path, "request", |s| s.request("state", Value::Null))
+        }),
+    )
+    .await???;
+    assert_eq!(observed["cancelled"].as_array().unwrap().len(), 1);
+    b.tool("workspace_symbols", query("release")).await;
+    let fresh = a.tool("workspace_symbols", query("after")).await;
+    assert_eq!(fresh["data"][0]["name"], "after");
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
+        1
+    );
+    let unsupported = a
+        .call(
+            "call_hierarchy",
+            json!({
+                "workspace_root":root,"document_path":root.join("lib.rs"),"position":"0:0"
+            }),
+        )
+        .await;
+    assert_eq!(
+        unsupported["error"]["data"]["kind"],
+        "capability_unsupported"
+    );
+    a.disconnect().await;
+    b.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires installed rust-analyzer and Rust sources"]
+async fn real_analyzer_keeps_concurrent_diagnostic_views_private() -> Result<(), Box<dyn Error>> {
+    let root = create_temp_workspace("real-views");
+    let path = root.join("lib.rs");
+    let good = "pub fn value() -> i32 { 42 }";
+    let bad = "pub fn value() -> i32 { false }";
+    let saved = "pub fn value() -> i32 { false } pub fn second() -> i32 { true }";
+    fs::write(&path, saved)?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='view_test'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n[workspace]\n",
+    )?;
+    let host = RustAnalyzerMcpServer::new();
+    let analyzer = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join(format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX)))
+        .find(|file| file.is_file())
+        .expect("installed analyzer");
+    host.state().set_workspace_session_config(
+        WorkspaceSessionConfig::new(analyzer).env("CARGO_NET_OFFLINE", "true"),
+    );
+    let mut a = Connection::connect(host.new_client()).await;
+    let mut b = Connection::connect(host.new_client()).await;
+    let doc = json!({"workspace_root":root,"document_path":path});
+    let open = |text: &str| json!({"workspace_root":root,"document_path":path,"text":text});
+    let (first, second) = tokio::join!(
+        a.tool("open_document", open(good)),
+        b.tool("open_document", open(bad))
+    );
+    assert_eq!(first["data"]["version"], 0);
+    assert_eq!(second["data"]["version"], 0);
+    let (clean, broken) = tokio::join!(
+        a.tool("diagnostics", doc.clone()),
+        b.tool("diagnostics", doc.clone())
+    );
+    for report in [&clean, &broken] {
+        assert_eq!(report["data"]["source"], "buffer");
+        assert_eq!(report["data"]["version"], 0);
+    }
+    assert_eq!(clean["data"]["reliable"], true);
+    assert_eq!(clean["data"]["errors"], 0);
+    assert_eq!(broken["data"]["reliable"], true);
+    assert_eq!(broken["data"]["errors"], 1);
+    a.tool("close_document", doc.clone()).await;
+    assert_eq!(
+        b.tool("diagnostics", doc.clone()).await["data"],
+        broken["data"]
+    );
+    b.tool("close_document", doc.clone()).await;
+    let restored = a.tool("diagnostics", doc).await;
+    assert_eq!(restored["data"]["source"], "saved");
+    assert_eq!(restored["data"]["reliable"], true);
+    assert_eq!(restored["data"]["errors"], 2);
+    assert_eq!(fs::read_to_string(&path)?, saved);
+    a.disconnect().await;
+    b.disconnect().await;
+    drop(host);
     remove_temp_workspace(&root);
     Ok(())
 }

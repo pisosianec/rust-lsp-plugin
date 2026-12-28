@@ -9,6 +9,10 @@ independent of the application.
 Install `rust-analyzer` on PATH. The server resolves `rust-analyzer.exe` on
 Windows. No test binary override is needed for an installed analyzer.
 
+See the [semantic query guide](ANALYSIS.md) for navigation, batches, paging,
+macro and IR inspection, pull diagnostics, action previews and structural
+replacement. The guide includes [suggested skill updates](ANALYSIS.md#proposed-rust-lsp-skill-additions).
+
 ## In-process sessions
 
 One registry shares a saved-file analyzer per canonical workspace root.
@@ -187,7 +191,8 @@ pending requests 180 s. Overflow, incomplete frames, duplicate outstanding
 IDs and timeouts close the affected connection. An initialized idle chat has
 no request deadline. Supervised LSP response waits have a 60 s timeout.
 
-The MCP host discards analyzer stderr and raw LSP notifications. Each
+The MCP host discards analyzer stderr and raw LSP notifications after tracking
+progress and healthy intervals from server status. Each
 analyzer can queue 1024 progress events and server requests in total.
 Before reuse the host answers queued configuration and progress creation
 requests and discards stale progress. Overflow fails that analyzer's
@@ -396,4 +401,30 @@ cargo build --locked --release --bin rust-lsp-plugin
 For a new installation, set the Codex MCP command for `rust-lsp-plugin` to
 the absolute path of the installed release binary. Keep the analyzer on
 the server's PATH. Restart the MCP process after updating the binary.
-The tests use the bundled mock analyzer for LSP requests.
+Default tests use the bundled mock analyzer. The opt-in
+[release checks](tests/real_analyzer.py) use installed rust-analyzer on
+temporary crates or on a VkZ checkout. Run them from the parent checkout.
+The checkout runner serializes Cargo commands and keeps test failures visible.
+
+```powershell
+$plugin = 'Tools/rust-lsp-plugin'
+$exe = 'builds/tools/release/rust-lsp-plugin.exe'
+python CiCd run cargo build --locked --offline --manifest-path "$plugin/Cargo.toml" --target-dir builds/tools --release --bin rust-lsp-plugin
+python CiCd run python "$plugin/tests/real_analyzer.py" $exe --fixture
+python CiCd run python "$plugin/tests/real_analyzer.py" $exe
+python CiCd run cargo test --locked --offline --manifest-path "$plugin/Cargo.toml" --target-dir builds/tools --test server_registry real_analyzer_keeps_concurrent_diagnostic_views_private -- --ignored
+```
+
+The fixture checks five indexed implementations and three local ones, a
+disabled scope, multi-file SSR, UTF-8, lazy resolution, stale buffers and
+disabled diagnostics. The VkZ run reports wire sizes, client encoding costs,
+elapsed times and Windows working sets for the host and its analyzer. The
+last command uses two in-process MCP connections in the same registry with
+installed rust-analyzer. None of these checks install the server.
+
+For a paired VkZ comparison, build revision `e4c87ad` in a separate checkout
+using the same release options and toolchain. Run the current script with
+the absolute path of that older binary followed by `--baseline`, then run
+the current binary on the same VkZ sources. Both runs print the analyzer
+version and host revision. The VkZ assertions target the recorded Provider
+fixture in that checkout. Review those expectations when its source changes.
