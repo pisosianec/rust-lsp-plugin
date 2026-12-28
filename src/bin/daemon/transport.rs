@@ -52,7 +52,11 @@ async fn forward(
 ) -> io::Result<()> {
     let mut frames = Frames::new(input);
     while frames.read().await? {
-        timeout(IO_LIMIT, write_frame(&mut output, &frames.line, destination)).await??;
+        timeout(
+            IO_LIMIT,
+            write_frame(&mut output, &frames.line, destination),
+        )
+        .await??;
     }
     Ok(())
 }
@@ -198,9 +202,8 @@ impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
             }
             let bytes = self.frames.line.len();
             let mut line = BytesMut::from(self.frames.line.as_slice());
-            let mut codec = JsonRpcMessageCodec::<ClientJsonRpcMessage>::new_with_max_length(
-                FRAME_BYTES,
-            );
+            let mut codec =
+                JsonRpcMessageCodec::<ClientJsonRpcMessage>::new_with_max_length(FRAME_BYTES);
             let Some(message) = codec.decode(&mut line).ok()? else {
                 // Preserve rmcp's handling of unknown notifications.
                 continue;
@@ -217,7 +220,10 @@ impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
                         .insert(request.id.clone(), (Instant::now() + REQUEST_LIMIT, bytes));
                 }
                 JsonRpcMessage::Notification(n)
-                    if matches!(n.notification, ClientNotification::InitializedNotification(_)) =>
+                    if matches!(
+                        n.notification,
+                        ClientNotification::InitializedNotification(_)
+                    ) =>
                 {
                     self.initialize_by = None;
                 }
@@ -269,11 +275,17 @@ mod tests {
     #[tokio::test]
     async fn truncated_or_oversized_input_is_never_forwarded() {
         let mut truncated = Frames::new(&b"{}"[..]);
-        assert_eq!(truncated.read().await.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            truncated.read().await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
         let mut large = vec![b'x'; FRAME_BYTES + 1];
         large[FRAME_BYTES] = b'\n';
         let mut frames = Frames::new(large.as_slice());
-        assert_eq!(frames.read().await.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            frames.read().await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
         assert_eq!(frames.line.len(), FRAME_BYTES);
     }
 

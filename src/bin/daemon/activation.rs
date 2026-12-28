@@ -106,7 +106,9 @@ pub(super) fn receive(config: &Path) -> Option<Owner> {
         {
             return None;
         }
-        let (hello, names) = timeout(HANDSHAKE_LIMIT, read_launch(&mut pipe)).await.ok()??;
+        let (hello, names) = timeout(HANDSHAKE_LIMIT, read_launch(&mut pipe))
+            .await
+            .ok()??;
         Some((owner, peer, hello, names))
     })?;
     drop(runtime);
@@ -123,7 +125,9 @@ pub(super) fn receive(config: &Path) -> Option<Owner> {
     Arc::try_unwrap(scope.owner).ok()
 }
 
-async fn read_launch(pipe: &mut (impl AsyncRead + Unpin)) -> Option<([u8; HELLO_LEN], Vec<String>)> {
+async fn read_launch(
+    pipe: &mut (impl AsyncRead + Unpin),
+) -> Option<([u8; HELLO_LEN], Vec<String>)> {
     let mut hello = [0; HELLO_LEN];
     pipe.read_exact(&mut hello).await.ok()?;
     let len = pipe.read_u32_le().await.ok()? as usize;

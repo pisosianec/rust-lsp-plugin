@@ -144,7 +144,7 @@ impl Owner {
             .with_file_name("mock_rust_analyzer.exe");
         (owner.identity == expected
             && owner.image()?.canonicalize().ok()? == mock.canonicalize().ok()?)
-            .then_some(owner)
+        .then_some(owner)
     }
 }
 
@@ -207,11 +207,38 @@ mod tests {
 
     #[test]
     fn rejects_reused_ambiguous_and_self_parent_ids() {
-        let child = Identity { pid: 9, created: 100 };
-        assert!(older(Identity { pid: 7, created: 99 }, child));
-        assert!(!older(Identity { pid: 7, created: 100 }, child));
-        assert!(!older(Identity { pid: 7, created: 101 }, child));
-        assert!(!older(Identity { pid: 9, created: 99 }, child));
+        let child = Identity {
+            pid: 9,
+            created: 100,
+        };
+        assert!(older(
+            Identity {
+                pid: 7,
+                created: 99
+            },
+            child
+        ));
+        assert!(!older(
+            Identity {
+                pid: 7,
+                created: 100
+            },
+            child
+        ));
+        assert!(!older(
+            Identity {
+                pid: 7,
+                created: 101
+            },
+            child
+        ));
+        assert!(!older(
+            Identity {
+                pid: 9,
+                created: 99
+            },
+            child
+        ));
     }
 
     #[test]
@@ -223,9 +250,15 @@ mod tests {
 
     #[test]
     fn rejects_cli_paths_and_unrelated_images() {
-        assert!(!desktop_image(Path::new(r"C:\package\app\resources\codex.exe")));
-        assert!(!desktop_image(Path::new(r"C:\OpenAI\Codex\bin\version\codex.exe")));
+        assert!(!desktop_image(Path::new(
+            r"C:\package\app\resources\codex.exe"
+        )));
+        assert!(!desktop_image(Path::new(
+            r"C:\OpenAI\Codex\bin\version\codex.exe"
+        )));
         assert!(!desktop_image(Path::new(r"C:\package\bin\ChatGPT.exe")));
-        assert!(!desktop_image(Path::new(r"C:\package\app\ChatGPTHelper.exe")));
+        assert!(!desktop_image(Path::new(
+            r"C:\package\app\ChatGPTHelper.exe"
+        )));
     }
 }

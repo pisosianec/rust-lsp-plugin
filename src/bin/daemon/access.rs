@@ -124,7 +124,8 @@ impl Access {
                 }
             }
             if info.PrivilegeCount != 0 {
-                let privileges = slice::from_raw_parts(info.Privileges, info.PrivilegeCount as usize);
+                let privileges =
+                    slice::from_raw_parts(info.Privileges, info.PrivilegeCount as usize);
                 for privilege in privileges {
                     hash.update(privilege.Luid.HighPart.to_le_bytes());
                     hash.update(privilege.Luid.LowPart.to_le_bytes());

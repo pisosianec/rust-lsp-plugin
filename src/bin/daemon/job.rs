@@ -6,8 +6,8 @@ mod windows_job;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, IsProcessInJob, JobObjectBasicProcessIdList, QueryInformationJobObject,
-    TerminateJobObject,
+    AssignProcessToJobObject, IsProcessInJob, JobObjectBasicProcessIdList,
+    QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 

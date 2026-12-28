@@ -132,7 +132,10 @@ fn rejects_non_monotonic_document_versions() -> Result<(), Box<dyn Error>> {
         session.replace_document(&file_path, "overflow"),
         Err(WorkspaceSessionError::NonMonotonicDocumentVersion { .. })
     ));
-    assert_eq!(session.document(&file_path)?.unwrap().text(), "fn last() {}");
+    assert_eq!(
+        session.document(&file_path)?.unwrap().text(),
+        "fn last() {}"
+    );
 
     session.shutdown()?;
     remove_temp_workspace(&workspace_root);

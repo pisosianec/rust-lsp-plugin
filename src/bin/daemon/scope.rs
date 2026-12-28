@@ -111,7 +111,7 @@ impl Scope {
         (peer.session == self.owner.session
             && peer.identity.created >= self.owner.identity.created
             && self.owner.alive())
-            .then_some(peer)
+        .then_some(peer)
     }
 }
 

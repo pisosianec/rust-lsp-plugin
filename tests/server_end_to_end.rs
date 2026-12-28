@@ -108,15 +108,17 @@ fn cancelling_the_first_waiter_keeps_startup_and_skips_its_edit() -> Result<(), 
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     initialize_server(&mut stdin, &mut stdout)?;
 
-    let open = |id: u64| json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "tools/call",
-        "params": {
-            "name": "open_document",
-            "arguments": { "workspace_root": root, "document_path": file, "text": "fn f() {}" }
-        }
-    });
+    let open = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "open_document",
+                "arguments": { "workspace_root": root, "document_path": file, "text": "fn f() {}" }
+            }
+        })
+    };
     write_message(&mut stdin, &open(2))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !root.join("mock-starts").exists() {
@@ -124,11 +126,14 @@ fn cancelling_the_first_waiter_keeps_startup_and_skips_its_edit() -> Result<(), 
         thread::sleep(Duration::from_millis(10));
     }
     write_message(&mut stdin, &open(3))?;
-    write_message(&mut stdin, &json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/cancelled",
-        "params": { "requestId": 2 }
-    }))?;
+    write_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 2 }
+        }),
+    )?;
     let cancelled = read_message(&mut stdout)?.expect("cancellation");
     assert_eq!(cancelled["id"], 2);
     assert_eq!(cancelled["error"]["code"], -32800);
@@ -136,9 +141,14 @@ fn cancelling_the_first_waiter_keeps_startup_and_skips_its_edit() -> Result<(), 
     fs::remove_file(root.join("mock-hold"))?;
     let survivor = read_message(&mut stdout)?.expect("surviving request");
     assert_eq!(survivor["id"], 3);
-    assert_eq!(survivor["result"]["structuredContent"]["data"]["version"], 0);
     assert_eq!(
-        fs::read_to_string(root.join("mock-starts"))?.lines().count(),
+        survivor["result"]["structuredContent"]["data"]["version"],
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
         1
     );
     drop(stdin);
@@ -284,7 +294,10 @@ fn mcp_server_exercises_stateful_tool_flows() -> Result<(), Box<dyn Error>> {
         json!("better_answer"),
     );
     let workspace_edit = &rename_result["structuredContent"]["workspace_edit"];
-    assert_eq!(fs::read_to_string(&file)?, "pub fn answer() -> u32 { 42 }\n");
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        "pub fn answer() -> u32 { 42 }\n"
+    );
     assert!(
         workspace_edit["changes"]
             .as_array()

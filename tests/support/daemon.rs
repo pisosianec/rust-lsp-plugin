@@ -83,7 +83,10 @@ fn connect(owner: &Child, start: bool) -> Disposable {
     if !start {
         client.arg("--attach-only");
     }
-    client.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    client
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     Disposable(client.spawn().unwrap())
 }
 
@@ -151,7 +154,10 @@ impl Tree {
             write_message(&mut input, &request).unwrap();
             if idle {
                 let reply = read_message(&mut output).unwrap().unwrap();
-                assert_eq!(reply["result"]["structuredContent"]["data"][0]["name"], "alpha");
+                assert_eq!(
+                    reply["result"]["structuredContent"]["data"][0]["name"],
+                    "alpha"
+                );
             }
             sent.send(input).unwrap();
         });
@@ -238,14 +244,26 @@ fn daemon_crash_releases_the_job_without_touching_the_owner() {
     tree.assert_released();
     assert_eq!(wait(&tree.owner.0, 0), WAIT_TIMEOUT);
     let mut report = String::new();
-    tree.client.0.stderr.take().unwrap().read_to_string(&mut report).unwrap();
+    tree.client
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut report)
+        .unwrap();
     assert!(report.contains("Private buffers lost"));
     assert!(!report.contains("fn a()"));
     fs::remove_file(tree.root.join("mock-hold")).unwrap();
     let mut fresh = Chat::initialize(connect(&tree.owner.0, true));
     fresh.analyzer(&tree.root);
     fresh.close();
-    assert_eq!(fs::read_to_string(tree.root.join("mock-starts")).unwrap().lines().count(), 2);
+    assert_eq!(
+        fs::read_to_string(tree.root.join("mock-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -272,7 +290,11 @@ impl Chat {
         let mut input = child.0.stdin.take().unwrap();
         let mut output = BufReader::new(child.0.stdout.take().unwrap());
         initialize_server(&mut input, &mut output).unwrap();
-        Self { child, input, output }
+        Self {
+            child,
+            input,
+            output,
+        }
     }
 
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
@@ -299,12 +321,17 @@ fn idle_sweep_releases_only_the_saved_tree_while_stdio_remains_connected() {
     let file = private.join("lib.rs");
     fs::write(&file, "").unwrap();
     let mut command = command("--test-client", &owner.0, birth(&owner.0));
-    command.env("RUST_LSP_PLUGIN_IDLE_SECONDS", "1")
-        .stdin(Stdio::piped()).stdout(Stdio::piped());
+    command
+        .env("RUST_LSP_PLUGIN_IDLE_SECONDS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
     let mut chat = Chat::initialize(Disposable(command.spawn().unwrap()));
-    chat.tool("open_document", json!({
-        "workspace_root": private, "document_path": file, "text": "fn unsaved() {}"
-    }));
+    chat.tool(
+        "open_document",
+        json!({
+            "workspace_root": private, "document_path": file, "text": "fn unsaved() {}"
+        }),
+    );
     let held = observe(&private, "mock-starts");
     let held_worker = observe(&private, "mock-worker");
     chat.analyzer(&saved);
@@ -313,11 +340,20 @@ fn idle_sweep_releases_only_the_saved_tree_while_stdio_remains_connected() {
     assert_eq!(wait(&idle, 5000), WAIT_OBJECT_0);
     assert_eq!(wait(&worker, EXIT_LIMIT_MS), WAIT_OBJECT_0);
     assert_eq!(wait(&held, 0), WAIT_TIMEOUT);
-    chat.tool("close_document", json!({ "workspace_root": private, "document_path": file }));
+    chat.tool(
+        "close_document",
+        json!({ "workspace_root": private, "document_path": file }),
+    );
     assert_eq!(wait(&held, EXIT_LIMIT_MS), WAIT_OBJECT_0);
     assert_eq!(wait(&held_worker, EXIT_LIMIT_MS), WAIT_OBJECT_0);
     chat.analyzer(&saved);
-    assert_eq!(fs::read_to_string(saved.join("mock-starts")).unwrap().lines().count(), 2);
+    assert_eq!(
+        fs::read_to_string(saved.join("mock-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
     chat.close();
     drop(owner);
     remove_temp_workspace(&saved);
@@ -337,18 +373,28 @@ fn inherited_pipes_do_not_hide_analyzer_exit_during_a_private_request() {
     let analyzer = observe(&root, "mock-starts");
     let worker = observe(&root, "mock-worker");
     fs::write(root.join("mock-exit-on-request"), "").unwrap();
-    write_message(&mut chat.input, &json!({
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {
-            "name": "workspace_symbols", "arguments": { "workspace_root": root, "query": "a" }
-        }
-    })).unwrap();
+    write_message(
+        &mut chat.input,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "workspace_symbols", "arguments": { "workspace_root": root, "query": "a" }
+            }
+        }),
+    )
+    .unwrap();
     assert_eq!(wait(&analyzer, EXIT_LIMIT_MS), WAIT_OBJECT_0);
     assert_eq!(wait(&worker, EXIT_LIMIT_MS), WAIT_OBJECT_0);
     let reply = read_message(&mut chat.output).unwrap().unwrap();
     assert_eq!(reply["id"], 3);
     assert!(reply["error"].is_object());
-    assert_eq!(fs::read_to_string(root.join("mock-starts")).unwrap().lines().count(), 1);
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     fs::remove_file(root.join("mock-exit-on-request")).unwrap();
     thread::sleep(Duration::from_secs(1));
     assert_eq!(chat.tool("replace_document", edit)["version"], 1);
@@ -373,9 +419,11 @@ fn independent_stdio_launches_share_saved_work_and_keep_private_views_separate()
         let mut b = Chat::initialize(second);
         let saved = a.analyzer(&workspace);
         assert_eq!(b.analyzer(&workspace), saved);
-        let edit = |text: &str| json!({
-            "workspace_root": workspace, "document_path": file, "text": text
-        });
+        let edit = |text: &str| {
+            json!({
+                "workspace_root": workspace, "document_path": file, "text": text
+            })
+        };
         assert_eq!(a.tool("open_document", edit("fn a() {}"))["version"], 0);
         assert_eq!(a.tool("replace_document", edit("fn aa() {}"))["version"], 1);
         let private = a.analyzer(&workspace);
@@ -436,9 +484,13 @@ fn cancellation_of_the_same_request_id_is_local_to_one_pipe() {
         write_message(&mut a.input, &query).unwrap();
         let analyzer = observe(&workspace, "mock-starts");
         write_message(&mut b.input, &query).unwrap();
-        write_message(&mut a.input, &json!({
-            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 2 }
-        })).unwrap();
+        write_message(
+            &mut a.input,
+            &json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 2 }
+            }),
+        )
+        .unwrap();
         let cancelled = read_message(&mut a.output).unwrap().unwrap();
         assert_eq!(cancelled["id"], 2);
         assert_eq!(cancelled["error"]["code"], -32800);
@@ -446,7 +498,13 @@ fn cancellation_of_the_same_request_id_is_local_to_one_pipe() {
         let reply = read_message(&mut b.output).unwrap().unwrap();
         assert_eq!(reply["id"], 2);
         assert!(reply["result"]["structuredContent"]["data"]["status"].is_string());
-        assert_eq!(fs::read_to_string(workspace.join("mock-starts")).unwrap().lines().count(), 1);
+        assert_eq!(
+            fs::read_to_string(workspace.join("mock-starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
         a.close();
         b.close();
         tx.send(analyzer).unwrap();

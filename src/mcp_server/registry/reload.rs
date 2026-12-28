@@ -51,7 +51,9 @@ impl ServerState {
             let settings = cargo_settings::read(root)?;
             let current = project_revision(root);
             if live.launch != LaunchIdentity::read(root, &reservation.config)? {
-                return Err(ServerError::not_ready("launch inputs changed during reload"));
+                return Err(ServerError::not_ready(
+                    "launch inputs changed during reload",
+                ));
             }
             {
                 let registry = self.registry();
