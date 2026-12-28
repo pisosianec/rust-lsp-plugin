@@ -68,7 +68,7 @@ fn registered_here() -> Result<(), Failure> {
         .and_then(|s| s.strip_suffix(&[0]))
         .ok_or(Failure::Image)?;
     let image = std::env::current_exe().map_err(|_| Failure::Image)?;
-    if bytes % 2 != 0 || OsString::from_wide(path) != image.as_os_str() {
+    if !bytes.is_multiple_of(2) || OsString::from_wide(path) != image.as_os_str() {
         return Err(Failure::Image);
     }
     Ok(())

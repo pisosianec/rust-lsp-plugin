@@ -22,7 +22,9 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    INFINITE, WaitForMultipleObjects, WaitForSingleObject,
+};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(2);
@@ -32,7 +34,11 @@ const SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const ANALYZER_REQUEST_LIMIT: Duration = Duration::from_secs(60);
 
 fn idle_limit() -> Duration {
-    idle_duration(std::env::var("RUST_LSP_PLUGIN_IDLE_SECONDS").ok().as_deref())
+    idle_duration(
+        std::env::var("RUST_LSP_PLUGIN_IDLE_SECONDS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn idle_duration(setting: Option<&str>) -> Duration {
@@ -85,7 +91,10 @@ pub(super) fn fixture(host: bool) -> ServerResult<()> {
     let mut args = std::env::args().skip(2);
     let expected = owner::Identity {
         pid: args.next().ok_or("missing fixture PID")?.parse()?,
-        created: args.next().ok_or("missing fixture creation time")?.parse()?,
+        created: args
+            .next()
+            .ok_or("missing fixture creation time")?
+            .parse()?,
     };
     // A bad fixture must never fall through to discovery of a real owner.
     let owner = Owner::fixture(expected).ok_or("invalid fixture owner")?;
@@ -148,7 +157,10 @@ async fn host(owner: Arc<Owner>, mode: Mode, stop: CancellationToken) -> ServerR
             .access_context(&scope.key)
             .request_timeout(ANALYZER_REQUEST_LIMIT),
     );
-    let mut security = scope.access.security().ok_or("daemon security unavailable")?;
+    let mut security = scope
+        .access
+        .security()
+        .ok_or("daemon security unavailable")?;
     let name = scope.pipe_name();
     let mut bind = |first| {
         // SAFETY: the descriptor remains owned here for the entire synchronous
