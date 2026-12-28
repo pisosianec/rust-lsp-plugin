@@ -81,6 +81,8 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
     let mut expected = vec![
         "definitions",
         "analyzer_status",
+        "warm_workspace",
+        "analyzer_metrics",
         "view_syntax_tree",
         "references",
         "hover",

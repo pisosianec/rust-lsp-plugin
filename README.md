@@ -34,6 +34,28 @@ Only the startup continues. An expired query or pending refresh is never
 replayed. Stalled loads eventually fail and enter the usual backoff. The
 explicit refresh and private document recovery paths keep their own limits.
 
+### Background warmup and metrics
+
+Call `warm_workspace` once with the intended absolute `workspace_root` when
+starting Rust work. Continue reading documentation or working on other files.
+The tool validates the root and settings, then returns `scheduled` as soon as
+the worker accepts the launch. This does not guarantee a successful load.
+Normal queries join the same launch without polling. The tool returns
+`ready` for reuse, `private` for an existing private view, or `busy` when
+the workspace or one of the two background slots is unavailable. No
+workspace is inferred from the desktop process's current directory.
+
+`analyzer_metrics` takes no arguments. It reports numeric totals in memory
+for the current host configuration across all clients. Saved launch attempts
+(`starts`) include explicit `warmups`, current `loading` and completed
+`startup_failures`. `startup_ms` sums wall time for completed launch attempts.
+`reuses` counts admissions to an existing saved session, including warmup
+hits. `idle_evictions` counts live processes released by the idle sweep.
+`read_timeouts` includes private and saved reads that expired before dispatch.
+Sampling starts no analyzer and leaves idle deadlines untouched. Counters
+reset on host configuration replacement or process exit. No source, paths,
+queries or environment data are recorded or exported.
+
 `RustAnalyzerMcpServer::new()` creates a registry and its first client.
 Use `new_client()` for each additional transport and `serve_connection`
 to bind its lifetime. Copies of `state()` refer to the same connection.

@@ -639,6 +639,52 @@ fn normalize_text_edit(edit: TextEdit) -> TextEditSummary {
 #[tool_router]
 impl RustAnalyzerMcpServer {
     #[tool(
+        name = "warm_workspace",
+        description = "At the start of Rust work, schedule saved analysis for the intended absolute workspace root while reading documentation. No polling is needed. Normal queries join the same launch.",
+        annotations(
+            title = "Warm Rust Workspace",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn warm_workspace(
+        &self,
+        params: Parameters<WorkspaceRootInput>,
+    ) -> Result<Json<ReadOnlyToolResult<WarmupState>>, ErrorData> {
+        let data = self
+            .state
+            .warm(params.0.workspace_root)
+            .await
+            .map_err(|error| error.with_operation("warm_workspace"))?;
+        Ok(Json(ReadOnlyToolResult {
+            data,
+            execution: Default::default(),
+        }))
+    }
+
+    #[tool(
+        name = "analyzer_metrics",
+        description = "Read aggregate runtime counters without starting an analyzer or refreshing its idle timer.",
+        annotations(
+            title = "Analyzer Metrics",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn analyzer_metrics(
+        &self,
+    ) -> Result<Json<ReadOnlyToolResult<AnalyzerMetrics>>, ErrorData> {
+        Ok(Json(ReadOnlyToolResult {
+            data: self.state.metrics()?,
+            execution: Default::default(),
+        }))
+    }
+
+    #[tool(
         name = "hover",
         description = "Inspect hover information for a symbol in a workspace document. Works on saved files without open_document; use open_document only to analyze unsaved or in-memory content.",
         annotations(
@@ -1103,7 +1149,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
             protocol_version: ProtocolVersion::default(),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             instructions: Some(
-                "Rust analyzer MCP runtime bootstrap. Tool coverage is added by follow-up issues."
+                "Call warm_workspace once when starting Rust work on a known root. Continue other work immediately. Navigation shares the same saved analyzer."
                     .into(),
             ),
             server_info: rmcp::model::Implementation::from_build_env(),

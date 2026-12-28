@@ -246,6 +246,41 @@ pub struct SymbolSummary {
     pub location: DocumentLocation,
 }
 
+/// Result of a non-blocking request to warm saved analysis.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmupState {
+    /// The worker has accepted a new launch.
+    Scheduled,
+    /// The current analyzer can already serve this workspace.
+    Ready,
+    /// A request already owns the workspace or the warmup limit was reached.
+    Busy,
+    /// This connection is using private documents.
+    Private,
+}
+
+/// Aggregate, in-memory counters for the current host configuration.
+#[derive(Clone, Copy, Default, Serialize, JsonSchema)]
+pub struct AnalyzerMetrics {
+    /// Saved session launch attempts, including failures.
+    pub starts: u64,
+    /// Saved session launches currently running.
+    pub loading: u64,
+    /// Saved launches requested through warm_workspace.
+    pub warmups: u64,
+    /// Failed saved launch attempts.
+    pub startup_failures: u64,
+    /// Total elapsed milliseconds for completed launch attempts.
+    pub startup_ms: u64,
+    /// Successful admissions to an existing saved session.
+    pub reuses: u64,
+    /// Live saved analyzers evicted due to inactivity.
+    pub idle_evictions: u64,
+    /// MCP reads that expired before dispatch, including queue time.
+    pub read_timeouts: u64,
+}
+
 /// Representative analyzer-status output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AnalyzerStatusSummary {

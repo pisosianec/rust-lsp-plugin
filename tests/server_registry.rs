@@ -756,6 +756,66 @@ async fn wait_for_file(path: &Path) {
 }
 
 #[tokio::test]
+async fn warmup_returns_before_indexing_and_shares_counters_without_paths()
+-> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let root = create_temp_workspace("warmup");
+    let mut a = Connection::connect(host.new_client()).await;
+    let mut b = Connection::connect(host.new_client()).await;
+    let args = json!({ "workspace_root": root });
+    let metrics = b.tool("analyzer_metrics", json!({})).await;
+    assert_eq!(metrics["data"]["starts"], 0);
+    fs::write(root.join("rust-analyzer.toml"), "cargo.features = [")?;
+    let invalid = a.call("warm_workspace", args.clone()).await;
+    assert_eq!(invalid["error"]["data"]["kind"], "invalid_input");
+    assert!(!root.join("mock-starts").exists());
+    fs::remove_file(root.join("rust-analyzer.toml"))?;
+    fs::write(root.join("mock-hold-index"), "")?;
+    let initial = a.tool("warm_workspace", args.clone()).await;
+    assert_eq!(initial["data"], "scheduled");
+    wait_for_file(&root.join("mock-indexing")).await;
+    a.disconnect().await;
+    assert_eq!(b.tool("warm_workspace", args.clone()).await["data"], "busy");
+    let metrics = b.tool("analyzer_metrics", json!({})).await;
+    assert_eq!(metrics["data"]["loading"], 1);
+    assert_eq!(metrics["data"]["warmups"], 1);
+    host.state().evict_idle(Duration::ZERO);
+    fs::remove_file(root.join("mock-hold-index"))?;
+    b.analyzer(&root).await;
+    assert_eq!(
+        b.tool("warm_workspace", args.clone()).await["data"],
+        "ready"
+    );
+    let metrics = b.tool("analyzer_metrics", json!({})).await;
+    let data = &metrics["data"];
+    assert_eq!(data["loading"], 0);
+    assert_eq!(data["starts"], 1);
+    assert_eq!(data["reuses"], 2);
+    assert!(data["startup_ms"].as_u64().unwrap() > 0);
+    assert!(data.as_object().unwrap().values().all(Value::is_u64));
+    host.state().evict_idle(Duration::ZERO);
+    let metrics = b.tool("analyzer_metrics", json!({})).await;
+    assert_eq!(metrics["data"]["idle_evictions"], 1);
+    assert_eq!(metrics["data"]["starts"], 1);
+    let path = root.join("lib.rs");
+    fs::write(&path, "")?;
+    b.tool(
+        "open_document",
+        json!({ "workspace_root": root, "document_path": path, "text": "fn local() {}" }),
+    )
+    .await;
+    assert_eq!(b.tool("warm_workspace", args).await["data"], "private");
+    assert_eq!(
+        b.tool("analyzer_metrics", json!({})).await["data"]["starts"],
+        1
+    );
+    b.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[tokio::test]
 async fn caller_deadlines_leave_one_indexer_running_without_replaying_requests()
 -> Result<(), Box<dyn Error>> {
     for tool in ["workspace_symbols", "reload_workspace"] {
@@ -780,6 +840,11 @@ async fn caller_deadlines_leave_one_indexer_running_without_replaying_requests()
         assert_eq!(reply["id"], first);
         assert_eq!(reply["error"]["data"]["kind"], "not_ready");
         assert_eq!(b.receive().await["error"]["data"]["kind"], "not_ready");
+        let metrics = b.tool("analyzer_metrics", json!({})).await;
+        assert_eq!(
+            metrics["data"]["read_timeouts"],
+            if tool == "workspace_symbols" { 2 } else { 1 }
+        );
         host.state().evict_idle(Duration::ZERO);
         fs::remove_file(root.join("mock-hold-index"))?;
         let observer = host.state();
@@ -826,6 +891,9 @@ async fn stalled_indexing_has_a_hard_limit_and_backoff() -> Result<(), Box<dyn E
         .await??
         .unwrap_err();
     assert_eq!(failure.kind, ServerErrorKind::NotReady);
+    let metrics = a.tool("analyzer_metrics", json!({})).await;
+    assert_eq!(metrics["data"]["startup_failures"], 1);
+    assert_eq!(metrics["data"]["loading"], 0);
     assert_eq!(
         fs::read_to_string(root.join("mock-starts"))?
             .lines()

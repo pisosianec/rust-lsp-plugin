@@ -5,8 +5,8 @@ mod reload;
 
 use super::identity::{LaunchIdentity, root_key};
 use super::{
-    CloseDocumentSummary, LOADING_RETRY_TIMEOUT, RELOAD_WORKSPACE, ServerError,
-    WorkspaceSessionConfig, cargo_settings, normalize_workspace_root,
+    AnalyzerMetrics, CloseDocumentSummary, LOADING_RETRY_TIMEOUT, RELOAD_WORKSPACE, ServerError,
+    WarmupState, WorkspaceSessionConfig, cargo_settings, normalize_workspace_root,
 };
 use crate::lsp_client::workspace::{CargoSettings, absolutize_path};
 use crate::lsp_client::{
@@ -33,6 +33,7 @@ struct ClientId(u64);
 
 #[derive(Default)]
 struct Registry {
+    metrics: AnalyzerMetrics,
     shutdown: Option<CancellationToken>,
     config: Option<Arc<WorkspaceSessionConfig>>,
     roots: HashMap<PathBuf, Arc<RwLock<Entry>>>,
@@ -77,6 +78,9 @@ const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const REBUILD_PROC_MACROS: &str = "rebuild_proc_macros";
 const SAVED_LOAD_INTERVALS: u32 = 3;
+const MAX_BACKGROUND_WARMUPS: usize = 2;
+static WARMUP_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_BACKGROUND_WARMUPS);
 
 fn admission_timeout() -> ServerError {
     ServerError::not_ready("workspace is busy or still loading")
@@ -378,6 +382,7 @@ impl ServerState {
                 return;
             }
             let now = Instant::now();
+            let mut evictions = 0;
             let mut keep = |queue: &Arc<RwLock<Entry>>| {
                 // Only reserve() can upgrade a weak queue, under this same
                 // registry lock. Never wait for an entry while holding it.
@@ -394,6 +399,7 @@ impl ServerState {
                     retired.push(dead);
                 }
                 if entry.idle(now, limit) {
+                    evictions += u64::from(entry.live.is_some());
                     retired.extend(entry.live.take());
                     return false;
                 }
@@ -406,6 +412,7 @@ impl ServerState {
                     None => view.queue.strong_count() != 0,
                 });
             }
+            registry.metrics.idle_evictions += evictions;
         }
         // Never kill a child or wait for stdio threads under the registry lock.
         drop(retired);
@@ -425,6 +432,7 @@ impl ServerState {
                 .as_ref()
                 .is_some_and(|current| current.access_context != config.access_context);
             registry.config = Some(Arc::new(config));
+            registry.metrics = AnalyzerMetrics::default();
             for client in registry.clients.values_mut() {
                 client.last_root = None;
                 if reset {
@@ -555,6 +563,60 @@ impl ServerState {
             .map_err(|_| ServerError::internal("workspace reservation failed"))?
     }
 
+    pub(super) fn metrics(&self) -> Result<AnalyzerMetrics, ServerError> {
+        let mut registry = self.registry();
+        registry.client(self.client)?;
+        Ok(registry.metrics)
+    }
+
+    fn count(
+        &self,
+        config: &Arc<WorkspaceSessionConfig>,
+        update: impl FnOnce(&mut AnalyzerMetrics),
+    ) {
+        let mut registry = self.registry();
+        if registry.check_config(config).is_ok() {
+            update(&mut registry.metrics);
+        }
+    }
+
+    pub(super) async fn warm(self: &Arc<Self>, root: PathBuf) -> Result<WarmupState, ServerError> {
+        let reservation = self.reserve_async(root).await?;
+        let Ok(view) = reservation.view.try_read() else {
+            return Ok(WarmupState::Busy);
+        };
+        if view.has_documents() {
+            return Ok(WarmupState::Private);
+        }
+        drop(view);
+        let Ok(mut entry) = reservation.saved.clone().try_write_owned() else {
+            return Ok(WarmupState::Busy);
+        };
+        let Ok(slot) = WARMUP_SLOTS.try_acquire() else {
+            return Ok(WarmupState::Busy);
+        };
+        let state = self.clone();
+        let (reply, result) = oneshot::channel();
+        task::spawn_blocking(move || {
+            let _slot = slot;
+            let mut reply = Some(reply);
+            // Validate settings and the restart policy before acknowledging a start.
+            let job = state.prepare(&reservation, &mut entry, false, false, || {
+                state.count(&reservation.config, |m| m.warmups += 1);
+                let _ = reply.take().unwrap().send(Ok(WarmupState::Scheduled));
+            });
+            if job.is_ok() {
+                entry.touch();
+            }
+            if let Some(reply) = reply {
+                let _ = reply.send(job.map(|_| WarmupState::Ready));
+            }
+        });
+        result
+            .await
+            .map_err(|_| ServerError::internal("workspace warmup failed"))?
+    }
+
     async fn run_queued<T, F>(
         self: &Arc<Self>,
         root: PathBuf,
@@ -636,6 +698,7 @@ impl ServerState {
         entry: &mut Entry,
         private: bool,
         reload: bool,
+        on_start: impl FnOnce(),
     ) -> Result<Option<CargoSettings>, ServerError> {
         // Validate after admission. Invalid input leaves the running session intact.
         let root = &reservation.root;
@@ -655,6 +718,9 @@ impl ServerState {
             ensure_ready(&mut live.session)?;
             if let Err(error) = live.session.drain_background_events() {
                 return Err(entry.failed(reservation, error.into()));
+            }
+            if !private {
+                self.count(&reservation.config, |m| m.reuses += 1);
             }
             return Ok(changed.then_some(settings));
         }
@@ -680,8 +746,23 @@ impl ServerState {
             entry.check_restart(reservation)?;
         }
         entry.retire();
-        let mut live = LiveSession::start(reservation, launch, settings, private)
-            .map_err(|error| entry.failed(reservation, error))?;
+        if !private {
+            self.count(&reservation.config, |m| {
+                m.starts += 1;
+                m.loading += 1;
+            });
+        }
+        on_start();
+        let started = Instant::now();
+        let outcome = LiveSession::start(reservation, launch, settings, private);
+        if !private {
+            self.count(&reservation.config, |m| {
+                m.loading -= 1;
+                m.startup_failures += u64::from(outcome.is_err());
+                m.startup_ms += started.elapsed().as_millis() as u64;
+            });
+        }
+        let mut live = outcome.map_err(|error| entry.failed(reservation, error))?;
         if private {
             self.registry().check(self.client, reservation)?;
             if let Err(error) = live.session.restore_documents(&mut entry.pending) {
@@ -747,7 +828,7 @@ impl ServerState {
         let update = if matches!(request, Operation::Close) {
             None
         } else {
-            self.prepare(reservation, entry, private, reload)?
+            self.prepare(reservation, entry, private, reload, || {})?
         };
         {
             let mut registry = self.registry();

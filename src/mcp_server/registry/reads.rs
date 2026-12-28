@@ -114,7 +114,7 @@ impl ServerState {
             state.registry().check(state.client, &reservation)?;
             match &mut target {
                 Admission::Prepare(entry) => {
-                    state.prepare(&reservation, entry, view.is_none(), false)?;
+                    state.prepare(&reservation, entry, view.is_none(), false, || {})?;
                     entry.touch();
                 }
                 Admission::Join(entry) => {
@@ -136,6 +136,9 @@ impl ServerState {
                     if let Err(error) = live.session.drain_background_events() {
                         live.read_failed.store(true, Ordering::Release);
                         return Err(error.into());
+                    }
+                    if view.is_some() {
+                        state.count(&reservation.config, |m| m.reuses += 1);
                     }
                 }
             }
@@ -159,10 +162,16 @@ impl ServerState {
         F: FnOnce(&WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
         let reservation = self.reserve_async(root).await?;
-        let limit = reservation.config.workspace_loading_timeout;
-        let access = tokio::time::timeout(limit, self.admit_read(reservation))
-            .await
-            .map_err(|_| admission_timeout())??;
+        let config = reservation.config.clone();
+        let access = tokio::time::timeout(
+            config.workspace_loading_timeout,
+            self.admit_read(reservation),
+        )
+        .await
+        .map_err(|_| {
+            self.count(&config, |m| m.read_timeouts += 1);
+            admission_timeout()
+        })??;
         let (reply, result) = oneshot::channel();
         let state = self.clone();
         task::spawn_blocking(move || {
