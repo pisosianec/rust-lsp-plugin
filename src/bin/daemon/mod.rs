@@ -27,17 +27,28 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects, Wa
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_CLIENTS: usize = 16;
-const DEFAULT_IDLE_SECONDS: u64 = 12 * 60;
+const DEFAULT_IDLE_SECONDS: u64 = 25 * 60;
 const SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const ANALYZER_REQUEST_LIMIT: Duration = Duration::from_secs(60);
 
 fn idle_limit() -> Duration {
-    let seconds = std::env::var("RUST_LSP_PLUGIN_IDLE_SECONDS")
-        .ok()
+    idle_duration(std::env::var("RUST_LSP_PLUGIN_IDLE_SECONDS").ok().as_deref())
+}
+
+fn idle_duration(setting: Option<&str>) -> Duration {
+    let seconds = setting
         .and_then(|value| value.parse().ok())
         .filter(|seconds| *seconds > 0)
         .unwrap_or(DEFAULT_IDLE_SECONDS);
     Duration::from_secs(seconds)
+}
+
+#[test]
+fn idle_duration_defaults_to_twenty_five_minutes_and_honors_overrides() {
+    for setting in [None, Some("0"), Some("-1"), Some("invalid")] {
+        assert_eq!(idle_duration(setting), Duration::from_secs(1500));
+    }
+    assert_eq!(idle_duration(Some("90")), Duration::from_secs(90));
 }
 
 #[derive(Clone, Copy)]

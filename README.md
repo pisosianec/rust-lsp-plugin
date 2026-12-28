@@ -90,11 +90,10 @@ attaches it to that console. Both daemon and standalone sessions start the
 analyzer or rustup proxy with [`CREATE_NO_WINDOW`](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags).
 The daemon still assigns the suspended child to its job before resuming it.
 
-The daemon defaults to **12 minutes** of inactivity per saved workspace.
-This provisional midpoint of the 10–15 minute range gives short chat gaps
-some margin while bounding retention on longer breaks. Set
+The daemon defaults to **25 minutes** of inactivity per saved workspace.
+This keeps the index available through short breaks between tasks. Set
 `RUST_LSP_PLUGIN_IDLE_SECONDS` to a positive integer in the launch environment
-to override it. Missing, zero or invalid values use 720 seconds. The setting
+to override it. Missing, zero or invalid values use 1500 seconds. The setting
 participates in the existing environment compatibility check. Each sweep
 waits 30 seconds or the configured interval, whichever is shorter. The
 interval starts at operation completion. Queued, starting and dispatched
