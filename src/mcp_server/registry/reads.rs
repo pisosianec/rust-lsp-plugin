@@ -159,7 +159,10 @@ impl ServerState {
         F: FnOnce(&WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
         let reservation = self.reserve_async(root).await?;
-        let access = self.admit_read(reservation).await?;
+        let limit = reservation.config.workspace_loading_timeout;
+        let access = tokio::time::timeout(limit, self.admit_read(reservation))
+            .await
+            .map_err(|_| admission_timeout())??;
         let (reply, result) = oneshot::channel();
         let state = self.clone();
         task::spawn_blocking(move || {

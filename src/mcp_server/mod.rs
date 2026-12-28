@@ -126,8 +126,8 @@ impl WorkspaceSessionConfig {
         self
     }
 
-    /// Sets the maximum time to wait for rust-analyzer to finish loading the workspace after
-    /// initialization. Defaults to 60 seconds.
+    /// Sets the MCP admission and explicit refresh timeout (default 60 seconds).
+    /// A saved workspace may keep loading for up to three such intervals.
     pub fn workspace_loading_timeout(mut self, timeout: Duration) -> Self {
         self.workspace_loading_timeout = timeout;
         self
@@ -163,7 +163,6 @@ impl WorkspaceSessionConfig {
         let mut session = builder.spawn_for_host(shutdown)?;
         let timeout = self.request_timeout.unwrap_or(DEFAULT_INITIALIZE_TIMEOUT);
         session.initialize_with_timeout(Some(timeout))?;
-        session.wait_until_loaded(self.workspace_loading_timeout);
         Ok(session)
     }
 }

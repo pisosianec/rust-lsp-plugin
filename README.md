@@ -26,6 +26,14 @@ its original request ID. A fair read/write lock protects the selected
 workspace and client view until the response arrives. Edits, explicit
 refreshes, recovery and arbitrary mutable registry callbacks are exclusive.
 
+An MCP read waits up to 60 seconds for admission by default. A caller that
+times out receives `not_ready`. The admitted worker keeps consuming indexing
+progress on the same saved process for up to three loading intervals (180
+seconds after initialization by default). A new request can join the load.
+Only the startup continues. An expired query or pending refresh is never
+replayed. Stalled loads eventually fail and enter the usual backoff. The
+explicit refresh and private document recovery paths keep their own limits.
+
 `RustAnalyzerMcpServer::new()` creates a registry and its first client.
 Use `new_client()` for each additional transport and `serve_connection`
 to bind its lifetime. Copies of `state()` refer to the same connection.

@@ -732,6 +732,18 @@ fn main() -> io::Result<()> {
                         }
                     }),
                 )?;
+                if std::env::var_os("MOCK_REGISTRY").is_some()
+                    && Path::new("mock-hold-index").exists()
+                {
+                    fs::write("mock-indexing", "")?;
+                    let deadline = Instant::now() + Duration::from_secs(12);
+                    while Path::new("mock-hold-index").exists() {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, "index gate"));
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 write_message(
                     &mut writer,
                     &json!({

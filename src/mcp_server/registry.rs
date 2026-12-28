@@ -76,6 +76,11 @@ struct Entry {
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const REBUILD_PROC_MACROS: &str = "rebuild_proc_macros";
+const SAVED_LOAD_INTERVALS: u32 = 3;
+
+fn admission_timeout() -> ServerError {
+    ServerError::not_ready("workspace is busy or still loading")
+}
 
 struct Failure {
     config: Arc<WorkspaceSessionConfig>,
@@ -567,12 +572,33 @@ impl ServerState {
 
         // Always take the client queue first. Only saved work needs the shared
         // queue. Cancelling a waiter drops its guards without occupying a worker.
-        let mut view = reservation.view.clone().write_owned().await;
+        let remaining = || {
+            reservation
+                .config
+                .workspace_loading_timeout
+                .saturating_sub(reservation.arrived.elapsed())
+        };
+        let timed_out = |_| admission_timeout().with_operation(operation);
+        let view_lock = reservation.view.clone().write_owned();
+        let mut view = if matches!(request, Operation::Reload | Operation::RebuildProcMacros) {
+            tokio::time::timeout(remaining(), view_lock)
+                .await
+                .map_err(timed_out)?
+        } else {
+            view_lock.await
+        };
         let mut saved = if request.uses_saved(&view) {
-            Some(reservation.saved.clone().write_owned().await)
+            Some(
+                tokio::time::timeout(remaining(), reservation.saved.clone().write_owned())
+                    .await
+                    .map_err(timed_out)?,
+            )
         } else {
             None
         };
+        let (admitted, mut admission) = oneshot::channel();
+        let wait_for_launch = saved.is_some();
+        let remaining = remaining();
         let state = self.clone();
         let (reply, result) = oneshot::channel();
         task::spawn_blocking(move || {
@@ -581,11 +607,23 @@ impl ServerState {
                 &mut view,
                 saved.as_deref_mut(),
                 request,
-                || reply.is_closed(),
+                || reply.is_closed() || admitted.send(()).is_err(),
                 f,
             );
             let _ = reply.send(outcome);
         });
+        // Closing the admission channel prevents a timed-out refresh from
+        // running later. Once dispatched, the refresh owns its own deadline.
+        if wait_for_launch
+            && tokio::time::timeout(remaining, &mut admission)
+                .await
+                .is_err()
+        {
+            admission.close();
+            if admission.try_recv().is_err() {
+                return Err(admission_timeout().with_operation(operation));
+            }
+        }
         result
             .await
             .map_err(|_| failed())?
@@ -642,7 +680,7 @@ impl ServerState {
             entry.check_restart(reservation)?;
         }
         entry.retire();
-        let mut live = LiveSession::start(reservation, launch, settings)
+        let mut live = LiveSession::start(reservation, launch, settings, private)
             .map_err(|error| entry.failed(reservation, error))?;
         if private {
             self.registry().check(self.client, reservation)?;
@@ -662,7 +700,7 @@ impl ServerState {
         view: &mut Entry,
         saved: Option<&mut Entry>,
         request: Operation,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl FnOnce() -> bool,
         f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
     ) -> Result<T, ServerError> {
         self.registry().check(self.client, reservation)?;
@@ -702,7 +740,7 @@ impl ServerState {
         entry: &mut Entry,
         private: bool,
         request: Operation,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl FnOnce() -> bool,
         f: impl FnOnce(&mut Entry) -> Result<T, WorkspaceSessionError>,
     ) -> Result<T, ServerError> {
         let reload = matches!(request, Operation::Reload);
@@ -810,6 +848,7 @@ impl LiveSession {
         reservation: &Reservation,
         launch: LaunchIdentity,
         settings: CargoSettings,
+        private: bool,
     ) -> Result<Self, ServerError> {
         let Reservation { root, config, .. } = reservation;
         let mut session = config.spawn_initialized(
@@ -818,7 +857,20 @@ impl LiveSession {
             settings.clone(),
             reservation.shutdown.clone(),
         )?;
-        ensure_ready(&mut session)?;
+        // Only the worker owns the launch. A caller deadline can expire
+        // without killing a progressing saved analyzer or replaying a tool.
+        let limit = config.workspace_loading_timeout;
+        if !session.wait_until_loaded(limit)
+            && !private
+            && !session.is_disconnected()
+            && matches!(
+                session.loading_state(),
+                WorkspaceLoadingState::InProgress { .. }
+            )
+        {
+            session.wait_until_loaded(limit.saturating_mul(SAVED_LOAD_INTERVALS - 1));
+        }
+        check_loaded(&session)?;
         // A slow initialization can span a toolchain switch or a settings edit.
         if !settings.equivalent(&cargo_settings::read(root)?)
             || launch != LaunchIdentity::read(root, config)?
@@ -842,6 +894,10 @@ fn ensure_ready(session: &mut WorkspaceSession) -> Result<(), ServerError> {
     if *session.loading_state() != WorkspaceLoadingState::Ready {
         session.wait_until_loaded(LOADING_RETRY_TIMEOUT);
     }
+    check_loaded(session)
+}
+
+fn check_loaded(session: &WorkspaceSession) -> Result<(), ServerError> {
     if session.is_disconnected() {
         return Err(SessionError::Disconnected.into());
     }

@@ -756,6 +756,89 @@ async fn wait_for_file(path: &Path) {
 }
 
 #[tokio::test]
+async fn caller_deadlines_leave_one_indexer_running_without_replaying_requests()
+-> Result<(), Box<dyn Error>> {
+    for tool in ["workspace_symbols", "reload_workspace"] {
+        let host = configured_server();
+        let root = create_temp_workspace(tool);
+        host.state().set_workspace_session_config(
+            mock_config().workspace_loading_timeout(Duration::from_millis(700)),
+        );
+        let mut a = Connection::connect(host.new_client()).await;
+        let mut b = Connection::connect(host.new_client()).await;
+        fs::write(root.join("mock-hold-index"), "")?;
+        let args = if tool == "workspace_symbols" {
+            json!({ "workspace_root": root, "query": "hold_first" })
+        } else {
+            json!({ "workspace_root": root })
+        };
+        let first = a.begin(tool, args).await;
+        wait_for_file(&root.join("mock-indexing")).await;
+        b.begin("analyzer_status", json!({ "workspace_root": root }))
+            .await;
+        let reply = a.receive().await;
+        assert_eq!(reply["id"], first);
+        assert_eq!(reply["error"]["data"]["kind"], "not_ready");
+        assert_eq!(b.receive().await["error"]["data"]["kind"], "not_ready");
+        host.state().evict_idle(Duration::ZERO);
+        fs::remove_file(root.join("mock-hold-index"))?;
+        let observer = host.state();
+        let workspace = root.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            observer
+                .with_workspace_session(workspace, "request", |s| s.request("state", Value::Null))
+        })
+        .await??;
+        assert_eq!(snapshot["reload_workspace_requests"], 0);
+        assert!(!root.join("mock-reading").exists());
+        a.analyzer(&root).await;
+        assert_eq!(
+            fs::read_to_string(root.join("mock-starts"))?
+                .lines()
+                .count(),
+            1
+        );
+        a.disconnect().await;
+        b.disconnect().await;
+        drop(host);
+        remove_temp_workspace(&root);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_indexing_has_a_hard_limit_and_backoff() -> Result<(), Box<dyn Error>> {
+    let host = configured_server();
+    let root = create_temp_workspace("index-deadline");
+    host.state().set_workspace_session_config(
+        mock_config().workspace_loading_timeout(Duration::from_millis(350)),
+    );
+    let mut a = Connection::connect(host.new_client()).await;
+    fs::write(root.join("mock-hold-index"), "")?;
+    let first = a
+        .call("analyzer_status", json!({ "workspace_root": root }))
+        .await;
+    assert_eq!(first["error"]["data"]["kind"], "not_ready");
+    let observer = host.state();
+    let workspace = root.clone();
+    let waiter = tokio::task::spawn_blocking(move || pid(&observer, &workspace));
+    let failure = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await??
+        .unwrap_err();
+    assert_eq!(failure.kind, ServerErrorKind::NotReady);
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
+        1
+    );
+    a.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_reads_on_one_transport_and_across_clients_share_one_analyzer()
 -> Result<(), Box<dyn Error>> {
     let host = configured_server();
