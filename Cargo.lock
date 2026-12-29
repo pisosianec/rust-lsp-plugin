@@ -81,6 +81,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-desktop-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "windows-sys",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -494,6 +508,7 @@ dependencies = [
 name = "rust-lsp-plugin"
 version = "0.0.0"
 dependencies = [
+ "codex-desktop-host",
  "lsp-server",
  "lsp-types",
  "rmcp",
@@ -502,7 +517,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "tokio-util",

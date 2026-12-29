@@ -116,6 +116,11 @@ a matching open buffer returns `document_not_available` with `requires_open`.
 
 ## Windows daemon lifetime
 
+The Windows transport and owner supervision are shared through the
+[CodexDaemonRS submodule](codex-desktop-host/README.md). The plugin keeps
+its own COM class ID, analyzer registry, eviction policy and MCP framing.
+Other applications using the same library have independent listeners and jobs.
+
 The default command and `--daemon` serve one stdio client per launch. On
 Windows they try a local named pipe before reading stdin. Pass `--standalone`
 to bypass discovery and IPC for that launch. Other platforms run standalone.
@@ -386,6 +391,12 @@ those names in the Codex MCP server's `env_vars`. After restarting the server,
 check `OUT_DIR` in `analyzer_status` for a crate with a build script.
 
 ## Build and verify
+
+Initialize the pinned desktop library with
+`git submodule update --init --recursive` in the plugin checkout. If the
+plugin itself is a submodule, the same command from its parent initializes
+both levels. Run the [host checks](codex-desktop-host/README.md) when updating
+the shared library.
 
 Run these checks in this directory with stable Rust and the host linker.
 

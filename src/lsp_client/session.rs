@@ -319,7 +319,7 @@ fn spawn_windows(
     };
 
     // Even a rustup proxy must enter the nested job before it can spawn.
-    let job = crate::windows_job::kill_on_close().map_err(SessionError::Spawn)?;
+    let job = codex_desktop_host::kill_on_close().map_err(SessionError::Spawn)?;
     let mut child = command
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .spawn()

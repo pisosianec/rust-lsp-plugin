@@ -12,7 +12,7 @@ path = "src/bin/mock_rust_analyzer.rs"
 required-features = ["e2e-test"]
 
 [features]
-e2e-test = []
+e2e-test = ["codex-desktop-host/e2e-test"]
 
 [dependencies]
 lsp-server = "0.7.9"
@@ -28,29 +28,17 @@ tokio-util = "0.7.18"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
-sha2 = "0.10.9"
+codex-desktop-host = { path = "codex-desktop-host" }
 tokio = { version = "1.0", features = ["io-util", "net"] }
 tokio-util = { version = "0.7.18", features = ["codec"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Storage_FileSystem",
-    "Win32_Storage_Packaging_Appx",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Environment",
     "Win32_System_JobObjects",
-    "Win32_System_Pipes",
-    "Win32_System_Registry",
-    "Win32_System_RemoteDesktop",
-    "Win32_System_SystemServices",
     "Win32_System_Threading",
-    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]
 rust-lsp-plugin = { path = ".", features = ["e2e-test"] }
 
 [workspace]
+exclude = ["codex-desktop-host"]
