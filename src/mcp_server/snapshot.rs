@@ -26,7 +26,18 @@ impl<'a> Snapshot<'a> {
         path: &Path,
         expected: Option<i32>,
     ) -> QueryResult<Self> {
-        extension(s, "viewFileText")?;
+        let source = Self::local(s, path, expected)?;
+        source.verify(s)?;
+        Ok(source)
+    }
+
+    // A local prefilter may reject a file without an RPC. Always verify the
+    // source before interpreting offsets from the analyzer.
+    pub(super) fn local(
+        s: &'a WorkspaceSession,
+        path: &Path,
+        expected: Option<i32>,
+    ) -> QueryResult<Self> {
         let id = s.text_document_identifier(path)?;
         let open = s.document(path)?;
         let version = open.map(|doc| doc.version());
@@ -39,19 +50,24 @@ impl<'a> Snapshot<'a> {
             Some(doc) => Cow::Borrowed(doc.text()),
             None => Cow::Owned(read_saved(path)?),
         };
-        // A server file watcher can trail a disk write. Compare the actual
-        // analyzer snapshot, including after didOpen, without syncing the disk
-        // through the shared saved-only analyzer.
-        let seen: String = s.typed_request("rust-analyzer/viewFileText", &id)?;
-        if seen != text && seen != text.replace("\r\n", "\n") {
-            return Err(not_ready("analyzer text differs from the current document"));
-        }
         Ok(Self {
             path: uri_to_path(&id.uri),
             id,
             text,
             version,
         })
+    }
+
+    pub(super) fn verify(&self, s: &WorkspaceSession) -> QueryResult<()> {
+        extension(s, "viewFileText")?;
+        // A server file watcher can trail a disk write. Compare the actual
+        // analyzer snapshot, including after didOpen, without syncing the disk
+        // through the shared saved-only analyzer.
+        let seen: String = s.typed_request("rust-analyzer/viewFileText", &self.id)?;
+        if seen != self.text && seen != self.text.replace("\r\n", "\n") {
+            return Err(not_ready("analyzer text differs from the current document"));
+        }
+        Ok(())
     }
 
     pub(super) fn check_unchanged(&self) -> QueryResult<()> {

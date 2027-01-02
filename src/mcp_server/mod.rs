@@ -14,6 +14,7 @@ mod query;
 mod registry;
 mod schema;
 mod snapshot;
+mod symbols;
 mod tool;
 
 use crate::lsp_client::session::HostShutdown;
@@ -157,6 +158,7 @@ impl WorkspaceSessionConfig {
             .args(&self.args)
             .current_dir(workspace_root)
             .ready_timeout(self.ready_timeout)
+            .symbol_search(symbols::SEARCH_LIMIT)
             .cargo_settings(settings);
 
         if let Some(request_timeout) = self.request_timeout {

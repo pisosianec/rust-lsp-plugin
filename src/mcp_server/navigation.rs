@@ -18,6 +18,13 @@ use serde::{Deserialize, Serialize};
 type ResultOf<T> = Result<T, WorkspaceSessionError>;
 
 #[derive(Deserialize, JsonSchema)]
+struct OutlineInput {
+    #[serde(flatten)]
+    file: input::File,
+    kind: Option<symbols::Filter>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ImplementationsInput {
     #[serde(flatten)]
     target: input::Point,
@@ -35,7 +42,7 @@ struct ImplementationsInput {
 struct SourceInput {
     #[serde(flatten)]
     target: input::OptionalPoint,
-    /// Exact document_symbols name. Add position if the name is ambiguous.
+    /// Exact name. Use name! for a macro or add position to disambiguate.
     symbol: Option<String>,
     /// Copy data.revision when continuing a page.
     revision: Option<String>,
@@ -101,18 +108,17 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Outline a file. Pass at as position to read_symbol or call_hierarchy. detail=full includes name and declaration ranges.",
-        output_schema = output_schema::<Paged<Vec<OutlineSymbol>>>()
+        description = "Outline a file. Use kind=macro for declarations only. Pass at as position to read_symbol or call_hierarchy. detail=full includes both ranges.",
+        output_schema = output_schema::<symbols::Listing<Vec<OutlineSymbol>>>()
     )]
     async fn document_symbols(
         &self,
-        params: Parameters<input::Request<input::PagedInput<input::File>>>,
+        params: Parameters<input::Request<input::PagedInput<OutlineInput>>>,
     ) -> Result<CallToolResult, ErrorData> {
         let (root, input::PagedInput { target, page }) = params.0.split()?;
-        let path = target.resolve(&root)?;
+        let path = target.file.resolve(&root)?;
         self.query(root, ToolId::DocumentSymbols, move |s| {
-            let (data, page) = page.items(document_symbols(s, &path)?)?;
-            Ok(Paged::new(data, page))
+            symbols::outline(s, document_symbols(s, &path)?, target.kind, page)
         })
         .await
     }

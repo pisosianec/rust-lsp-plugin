@@ -511,6 +511,7 @@ dependencies = [
  "codex-desktop-host",
  "lsp-server",
  "lsp-types",
+ "proc-macro2",
  "rmcp",
  "rmcp-macros",
  "rust-lsp-plugin",

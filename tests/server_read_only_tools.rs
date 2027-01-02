@@ -284,6 +284,20 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     )?;
     assert_eq!(full["structuredContent"]["data"]["status"], "workspace");
 
+    // The mock still reports a function while the saved declaration has changed.
+    fs::write(&file_path, "macro_rules! answer { () => {} }\n")?;
+    write_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc":"2.0", "id":101, "method":"tools/call",
+            "params":{"name":"document_symbols","arguments":{
+                "workspace_root":workspace_root,"loc":"src/lib.rs","kind":"macro"
+            }}
+        }),
+    )?;
+    let stale = read_message(&mut stdout)?.expect("stale macro response");
+    assert_eq!(stale["error"]["data"]["kind"], "not_ready", "{stale}");
+
     let source = "\nfn answer() -> u32 {\n    42\n}\n";
     let opened = call_tool(
         &mut stdin,

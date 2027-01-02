@@ -64,12 +64,17 @@ pub(super) fn read(
         byte_offset(&document.text, point)?;
     }
     require(session, "documentSymbolProvider")?;
-    let symbols = outline(
+    let mut symbols = outline(
         &document.path,
         session.document_symbols_for(document.id.clone())?,
     );
     document.check_unchanged()?;
-    let entry = select(&symbols, name, position)?;
+    let entry = if let Some(macro_name) = name.and_then(|name| name.strip_suffix('!')) {
+        symbols::retain_macro(&mut symbols, &document.text, macro_name);
+        select(&symbols, None, position)?
+    } else {
+        select(&symbols, name, position)?
+    };
     let start = byte_offset(&document.text, to_lsp_position(entry.range.start))?;
     let end = byte_offset(&document.text, to_lsp_position(entry.range.end))?;
     let source = document

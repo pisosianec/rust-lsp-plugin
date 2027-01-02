@@ -317,6 +317,14 @@ impl WorkspaceSessionBuilder {
         self
     }
 
+    pub(crate) fn symbol_search(mut self, limit: usize) -> Self {
+        // rust-analyzer otherwise stops at type hits, even if another item is an exact match.
+        let search = json!({ "kind": "all_symbols", "limit": limit });
+        self.initialization_options["workspace"]["symbol"]["search"] = search.clone();
+        self.workspace_configuration["rust-analyzer"]["workspace"]["symbol"]["search"] = search;
+        self
+    }
+
     /// Spawns the child process and creates a pre-initialize workspace session.
     pub fn spawn(self) -> Result<WorkspaceSession, WorkspaceSessionError> {
         self.spawn_for_host(None)

@@ -262,6 +262,11 @@ pub fn top() -> i32 { let café = Number(middle()); café.0 }
 #[test] fn direct() { assert_eq!(middle(), 5); }
 mod extra;
 #[cfg(any())] fn disabled() { struct Local; impl Provider for Local {} }
+struct EnumOptions;
+mod string_enum {}
+/// Maps each variant to a stable name.
+macro_rules! string_enum { () => { 42 } }
+fn parse_enum() -> i32 { string_enum!() }
 """
 
 BROKEN = """mod tools { pub struct Needed; }
@@ -282,6 +287,74 @@ def rejected(action, *kinds):
         assert exc.args[0]["data"]["kind"] in kinds, exc
         return
     raise AssertionError("expected an MCP error")
+
+
+def check_macro_search(c, source):
+    # A type hit must not suppress a macro hit or change a same-name module.
+    hits = c.call("workspace_symbols", query="enum")["data"]
+    assert {s["kind"] for s in hits if s["name"] == "string_enum"} == {"macro", "mod"}, hits
+    assert any(s["name"] == "EnumOptions" for s in hits)
+    assert any(s["name"] == "parse_enum" and s["kind"] == "fn" for s in hits)
+    match, = c.call("workspace_symbols", kind="macro", query="enum")["data"]
+    assert match["name"] == "string_enum" and match["doc"] == "Maps each variant to a stable name."
+    assert c.call("workspace_symbols", query="string_enum!")["data"] == [match]
+    body = c.call("read_symbol", loc=match["loc"])["data"]["text"]
+    assert "macro_rules!" in body
+    assert c.call("read_symbol", loc="src/lib.rs", symbol="string_enum!")["data"]["text"] == body
+    rejected(lambda: c.call("read_symbol", loc="src/lib.rs", symbol="parse_enum!"), "invalid_input")
+    assert match["loc"] in c.call("definitions", **point(source, "string_enum!()", "string_enum"))["data"]
+    exact, = c.call("workspace_symbols", query="string_enum", kind="macro", detail="full")["data"]
+    assert exact["kind"] == "macro" and exact["location"]["document_path"] == "src/lib.rs"
+    first = c.call("workspace_symbols", kind="macro", limit=1)
+    assert first["page"]["total"] == 2 and first["page"]["next_offset"] == 1, first
+    last = c.call("workspace_symbols", kind="macro", offset=1)
+    assert {s["name"] for s in first["data"] + last["data"]} == {"ignore", "string_enum"}
+    for detail in ("compact", "full"):
+        outline = c.call("document_symbols", loc="src/lib.rs", detail=detail)["data"]
+        assert any(s["name"] == "string_enum" and s["kind"] == "macro" for s in outline)
+    rejected(lambda: c.call("workspace_symbols"), "invalid_input")
+    rejected(lambda: c.call("workspace_symbols", kind="nonsense"), "invalid_input")
+    print("macro discovery, declaration locations and pages passed")
+
+
+def macro_workspace(binary, root):
+    # The consuming crate lives beside its local dependency. The definition
+    # sorts after the analyzer's default 128-result cutoff.
+    app = root / "app"
+    shared = root / "shared"
+    derive = app / "derive"
+    for crate, extra in [
+        (app, '[workspace]\nmembers=["derive"]\n[dependencies]\nfixture_shared={path="../shared"}\n'),
+        (shared, ''),
+        (derive, '[lib]\nproc-macro=true\n'),
+    ]:
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text(
+            f'[package]\nname="fixture_{crate.name}"\nversion="0.1.0"\nedition="2024"\n{extra}',
+            encoding="utf-8",
+        )
+    (app / "src/lib.rs").write_text(
+        "".join(f"fn enum_option_{i}() {{}}\n" for i in range(160))
+        + "pub fn use_shared() { fixture_shared::string_enum!(); }\n", encoding="utf-8",
+    )
+    (shared / "src/lib.rs").write_text(
+        "/// Café names.\n#[macro_export]\nmacro_rules /* a */ ! string_enum { () => {} }\n",
+        encoding="utf-8", newline="\r\n",
+    )
+    (derive / "src/lib.rs").write_text(
+        "use proc_macro::TokenStream;\n#[proc_macro_derive(StableName)]\n"
+        "pub fn derive_name(_: TokenStream) -> TokenStream { TokenStream::new() }\n",
+        encoding="utf-8",
+    )
+    with Client(binary, app) as c:
+        c.call("warm_workspace")
+        hit, = c.call("workspace_symbols", kind="macro", query="enum")["data"]
+        assert hit["loc"].startswith("../shared/src/lib.rs>") and hit["doc"] == "Café names.", hit
+        assert "string_enum" in c.call("read_symbol", loc=hit["loc"])["data"]["text"]
+        found = c.call("workspace_symbols", kind="macro")
+        assert not found.get("incomplete") and any(v["name"] == "string_enum" for v in found["data"]), found
+        assert any(v["name"] == "StableName" for v in found["data"]), found
+        print("cross-crate macros, derive names and broad search passed")
 
 
 def fixture(binary, root):
@@ -316,6 +389,7 @@ def fixture(binary, root):
         assert extended["potentially_incomplete"]
         symbols = c.call("workspace_symbols", query="Provider")["data"]
         assert any(item["name"] == "Provider" for item in symbols)
+        check_macro_search(c, source)
         tree = c.call("view_syntax_tree", limit=100, **doc)
         assert tree["data"]["tree"] and tree["page"]["next_offset"] == 100
         edges = c.call("call_hierarchy", detail="full", **middle)["data"]
@@ -356,10 +430,17 @@ def fixture(binary, root):
         rejected(lambda: c.call("read_symbol", symbol="Provider", **doc), "invalid_input")
         assert c.call("read_symbol", symbol="Provider", **provider)["data"]["text"].startswith("pub trait Provider")
         overlay = dict(document_path="src/extra.rs")
-        c.call("open_document", text=documented.replace("café", "changed"), **overlay)
-        rejected(lambda: c.call("read_symbol", **lookup, **continuation), "invalid_input", "not_ready")
-        assert "changed" in c.call("read_symbol", **lookup)["data"]["text"]
-        c.call("close_document", **overlay)
+        changed = documented.replace("café", "changed") + "\nmacro_rules! overlay_enum { () => {} }\n"
+        c.call("open_document", text=changed, **overlay)
+        try:
+            rejected(lambda: c.call("read_symbol", **lookup, **continuation), "invalid_input", "not_ready")
+            assert "changed" in c.call("read_symbol", **lookup)["data"]["text"]
+            found, = c.call("document_symbols", kind="macro", **overlay)["data"]
+            assert found["name"] == "overlay_enum" and found["kind"] == "macro"
+            assert c.call("workspace_symbols", query="overlay_enum!")["data"][0]["name"] == "overlay_enum"
+        finally:
+            c.call("close_document", **overlay)
+        assert not c.call("workspace_symbols", query="overlay_enum!")["data"]
         print("symbol comments, attributes, ambiguity and stale pages passed")
         assert start_line(c.call("type_definitions", **local)["data"][0]) == 15
         start = position(source, "café.0", "café")
@@ -483,6 +564,8 @@ def fixture(binary, root):
 if __name__ == "__main__":
     print(subprocess.check_output(["rust-analyzer", "--version"], text=True).strip())
     if "--fixture" in sys.argv:
+        with tempfile.TemporaryDirectory(prefix="rust-lsp-macros-") as path:
+            macro_workspace(sys.argv[1], Path(path))
         with tempfile.TemporaryDirectory(prefix="rust-lsp-real-") as path:
             fixture(sys.argv[1], Path(path))
     else:

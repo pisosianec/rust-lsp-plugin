@@ -56,8 +56,11 @@ struct BatchInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(extend("anyOf" = [{"required":["query"]},{"required":["kind"]}]))]
 struct SymbolsInput {
-    query: String,
+    /// Name or fragment. A trailing ! selects macros.
+    query: Option<String>,
+    kind: Option<symbols::Filter>,
     #[serde(flatten)]
     page: Page,
 }
@@ -318,8 +321,8 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        output_schema = output_schema::<Paged<Vec<SymbolSummary>>>(),
-        description = "Search symbols in a workspace.",
+        output_schema = output_schema::<symbols::Listing<Vec<symbols::Hit<SymbolSummary>>>>(),
+        description = "Search workspace names, including macros. Use kind=macro alone to discover macros or add a query to narrow the list. Reuse loc in read_symbol.",
         annotations(title = "Workspace Symbols")
     )]
     async fn workspace_symbols(
@@ -327,12 +330,17 @@ impl RustAnalyzerMcpServer {
         params: Parameters<input::Request<SymbolsInput>>,
     ) -> Result<CallToolResult, ErrorData> {
         let (root, input) = params.0.split()?;
+        if input.query.is_none() && input.kind.is_none() {
+            return Err(ServerError::invalid_input("provide query or kind").into());
+        }
         self.query(root, ToolId::WorkspaceSymbols, move |s| {
             require(s, "workspaceSymbolProvider")?;
-            let (symbols, page) = input.page.items(normalize_workspace_symbols(
-                s.workspace_symbols(input.query)?,
-            ))?;
-            Ok(Paged::new(symbols, page))
+            symbols::search(
+                s,
+                input.query.as_deref().unwrap_or_default(),
+                input.kind,
+                input.page,
+            )
         })
         .await
     }

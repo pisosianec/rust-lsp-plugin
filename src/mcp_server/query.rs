@@ -194,6 +194,11 @@ impl<T: Serialize> ItemPage<T> {
 }
 
 impl Page {
+    pub(super) fn item_window(self, total: usize) -> Result<std::ops::Range<usize>, Failure> {
+        let (start, end) = self.bounds(total, DEFAULT_ITEMS, 500)?;
+        Ok(start..end)
+    }
+
     pub(super) fn locations(
         self,
         mut values: Vec<DocumentLocation>,
