@@ -16,6 +16,13 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def start_line(item):
+    start, end = item["range"].split("-")
+    first, last = (tuple(map(int, point.split(":"))) for point in (start, end))
+    assert len(first) == len(last) == 2 and first <= last
+    return first[0]
+
+
 class Client:
     def __init__(self, binary, root):
         self.root = str(root.resolve())
@@ -205,7 +212,7 @@ def measure(binary, baseline):
             for mode, expected_heads in expected_impls(root).items():
                 res = bench(mode, lambda: c.call("implementations", mode=mode, **provider), 3)
                 print(mode, len(res["data"]), res.get("limitations"))
-                actual = {(root / r["document_path"], r["range"]["start"]["line"]) for r in res["data"]}
+                actual = {(root / r["document_path"], start_line(r)) for r in res["data"]}
                 assert len(res["data"]) == len(actual) and actual == expected_heads, actual ^ expected_heads
             expansion = bench("diesel", lambda: c.call("expand_macro", **macro), 3)
             print("expansion", expansion["page"], expansion["data"]["total_lines"])
@@ -298,7 +305,7 @@ def fixture(binary, root):
         assert "data" in c.call("warm_workspace")
         fast = c.call("implementations", **provider)
         extended = c.call("implementations", mode="extended", **provider)
-        lines = [entry["range"]["start"]["line"] for entry in extended["data"]]
+        lines = [start_line(entry) for entry in extended["data"]]
         print("implementations", len(fast["data"]), lines, extended["limitations"])
         assert len(fast["data"]) == 5 and sorted(lines) == list(range(1, 9))
         assert extended["potentially_incomplete"]
@@ -309,7 +316,12 @@ def fixture(binary, root):
         edges = c.call("call_hierarchy", **middle)["data"]
         assert any(r["from"]["name"] == "top" for r in edges), edges
         assert any(r["to"]["name"] == "leaf" and len(r["from_ranges"]) == 2 for r in edges), edges
+        assert all(isinstance(site, str) for edge in edges for site in edge["from_ranges"])
         assert c.call("document_symbols", limit=3, **doc)["page"]["next_offset"] == 3
+        outline = c.call("document_symbols", document_path="src/extra.rs")["data"]
+        location = next(entry["location"] for entry in outline if entry["name"] == "more")
+        read = c.call("read_symbol", document_path=location["document_path"], position=location["range"])
+        assert read["data"]["text"] == documented and start_line(read["data"]) == 2
         lookup = dict(document_path="src/extra.rs", symbol="more")
         first_page = c.call("read_symbol", limit=40, **lookup)
         assert first_page["data"]["text"] == documented.splitlines(keepends=True)[0], first_page
@@ -326,7 +338,7 @@ def fixture(binary, root):
         assert "changed" in c.call("read_symbol", **lookup)["data"]["text"]
         c.call("close_document", **overlay)
         print("symbol comments, attributes, ambiguity and stale pages passed")
-        assert c.call("type_definitions", **local)["data"][0]["range"]["start"]["line"] == 15
+        assert start_line(c.call("type_definitions", **local)["data"][0]) == 15
         start = position(source, "café.0", "café")
         line, col = map(int, start.split(":"))
         span = {"start": start, "end": f"{line}:{col+7}"}
@@ -334,7 +346,7 @@ def fixture(binary, root):
         assert "i32" in hover["data"]["contents"]["value"], hover
         rejected(lambda: c.call("hover", range=dict(span, end=f"{line}:{col+4}"), **doc), "invalid_input")
         mixed = c.call("batch", items=[
-            dict(method="hover", range=span, **doc),
+            dict(method="hover", range=f"{start}-{line}:{col+7}", **doc),
             dict(method="definitions", **local),
             dict(method="type_definitions", **local),
         ])["data"]
@@ -361,6 +373,7 @@ def fixture(binary, root):
         assert first["data"]["preview_id"] == rest["data"]["preview_id"] == preview["preview_id"]
         assert first["data"]["items"] + rest["data"]["items"] == preview["items"]
         selected_call = next(e for e in preview["items"] if e["document_path"] == "src/lib.rs")
+        assert isinstance(selected_call["range"], str)
         one = c.call("ssr", selections=[selected_call["range"]], **ssr)
         assert one["data"]["items"] == [selected_call], one
         rejected(lambda: c.call("ssr", selections=[{"start":"1:0", "end":"1:0"}], **ssr), "invalid_input")
@@ -368,6 +381,7 @@ def fixture(binary, root):
         report = c.call("diagnostics", expected_version=0, severity="error", **doc)["data"]
         print("buffer", report["reliable"], [(i["code"], i["message"][:60]) for i in report["items"]])
         assert report["reliable"] and report["errors"] and report["version"] == 0, report
+        assert all(isinstance(item["range"], str) for item in report["items"])
         code = next(i["code"] for i in report["items"] if i["code"])
         filtered = c.call("diagnostics", code=code, severity="error", **doc)["data"]["items"]
         assert filtered and all(i["code"] == code and i["severity"] == "error" for i in filtered)

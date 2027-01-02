@@ -53,6 +53,13 @@ fn capabilities(session: &WorkspaceSession) -> Result<&lsp_types::ServerCapabili
         .ok_or_else(|| not_ready("server capabilities unavailable"))
 }
 
+pub(super) fn require_utf8(session: &WorkspaceSession) -> Result<(), Failure> {
+    if capabilities(session)?.position_encoding != Some(lsp_types::PositionEncodingKind::UTF8) {
+        return Err(unsupported("analyzer did not negotiate UTF-8 positions"));
+    }
+    Ok(())
+}
+
 pub(super) fn require(session: &WorkspaceSession, name: &str) -> Result<(), Failure> {
     let caps = serde_json::to_value(capabilities(session)?)
         .map_err(|_| protocol("invalid server capabilities"))?;
@@ -215,11 +222,6 @@ impl RustAnalyzerMcpServer {
         f: impl FnOnce(&WorkspaceSession) -> Result<Value, Failure> + Send + 'static,
     ) -> Result<CallToolResult, ErrorData> {
         self.read_workspace(root, operation, move |session| {
-            if capabilities(session)?.position_encoding
-                != Some(lsp_types::PositionEncodingKind::UTF8)
-            {
-                return Err(unsupported("analyzer did not negotiate UTF-8 positions"));
-            }
             let mut result = f(session)?;
             result["execution"] = json!(ToolExecutionSummary::default());
             let text = result.to_string();

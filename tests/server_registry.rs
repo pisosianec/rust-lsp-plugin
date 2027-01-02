@@ -1206,6 +1206,24 @@ fn replaced_configuration_cannot_complete_another_generations_reload() -> Result
 }
 
 #[tokio::test]
+async fn rename_rejects_analyzer_coordinates_outside_utf8() -> Result<(), Box<dyn Error>> {
+    let root = create_temp_workspace("rename-utf16");
+    fs::write(root.join("lib.rs"), "fn café() {}")?;
+    let host = RustAnalyzerMcpServer::new();
+    host.state()
+        .set_workspace_session_config(mock_config().env("MOCK_UTF16", "1"));
+    let mut client = Connection::connect(host.new_client()).await;
+    let result = client.call("rename_symbol", json!({
+        "workspace_root":root, "document_path":"lib.rs", "position":"0:3-0:8", "new_name":"other"
+    })).await;
+    assert_eq!(result["error"]["data"]["kind"], "capability_unsupported");
+    client.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error>> {
     let root = create_temp_workspace("client-views");
     let source = root.join("lib.rs");
@@ -1258,13 +1276,14 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
             fs::canonicalize(root.join(location["document_path"].as_str().unwrap()))?,
             fs::canonicalize(&source)?
         );
-        assert_eq!(location["range"]["start"]["line"], version);
+        assert_eq!(location["range"], format!("{version}:0-{version}:1"));
         let mut rename = query.clone();
+        rename["position"] = location["range"].clone();
         rename["new_name"] = json!("preview");
         let preview = client.tool("rename_symbol", rename).await;
         let change = &preview["workspace_edit"]["changes"][0];
         assert_eq!(change["document_path"], location["document_path"]);
-        assert_eq!(change["edits"][0]["range"]["start"]["line"], version);
+        assert_eq!(change["edits"][0]["range"], location["range"]);
         assert_eq!(change["edits"][0]["new_text"], "preview");
     }
     assert_eq!(fs::read_to_string(&source)?, "pub fn external() {}");

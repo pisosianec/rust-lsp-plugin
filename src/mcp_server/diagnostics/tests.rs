@@ -84,6 +84,8 @@ fn filtering_keeps_error_count_and_preserves_related_locations() {
     assert_eq!(warnings.errors, 2);
     assert_eq!(warnings.items.len(), 1);
     let detail = &warnings.items[0]["related_information"][0];
+    assert_eq!(warnings.items[0]["range"], "0:0-0:0");
+    assert_eq!(detail["location"]["range"], "0:0-0:0");
     assert_eq!(detail["location"]["document_path"], "/other.rs");
     assert_eq!(detail["message"], "see here");
     assert_eq!(pull(None, Some("E0001"), true).items.len(), 2);

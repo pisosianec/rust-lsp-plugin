@@ -63,7 +63,7 @@ pub(super) fn render(
                 to_lsp_position(item.range.start) <= position
                     && position < to_lsp_position(item.range.end)
             });
-            let mut entry = json!({"position":format!("{line}:{character}")});
+            let mut entry = json!({"position":location.range.start});
             let mut truncated = false;
             if let Some(item) = symbol {
                 let (name, cut) = excerpt(&item.name, 0, SYMBOL_BYTES);

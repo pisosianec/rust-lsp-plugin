@@ -93,5 +93,8 @@ fn call_sites_are_ordered_deduplicated_and_all_reachable_through_pages() {
     }
     .items(calls)
     .unwrap();
-    assert_eq!(last[0].from_ranges, vec![range(SITES_PER_ROW as u32, 4, 7)]);
+    assert_eq!(
+        last[0].from_ranges,
+        vec![normalize_range(range(SITES_PER_ROW as u32, 4, 7))]
+    );
 }

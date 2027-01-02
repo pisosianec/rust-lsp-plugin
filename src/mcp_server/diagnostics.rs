@@ -324,7 +324,7 @@ fn collect(
                 continue;
             }
             let mut item = json!({
-                "document_path":document_path, "range":message.range, "message":message.message,
+                "document_path":document_path, "range":normalize_range(message.range), "message":message.message,
                 "severity":level, "code":id, "source":message.source
             });
             if related && let Some(info) = message.related_information {

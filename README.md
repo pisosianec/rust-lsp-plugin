@@ -380,14 +380,15 @@ work. MCP returns slash-separated paths relative to the request root,
 including `../Core` from WindowsRS. Paths on another drive or UNC share
 stay absolute. With a linked workspace root, external paths also stay
 absolute because the link can have a different parent. Resolve results
-against the same root, never the daemon's
-working directory or the caller's Git checkout. A path resolution error affects
+against the same root, never the daemon's working directory or the caller's
+Git checkout. A path resolution error affects
 only that call and does not retire a shared analyzer. Edits check the exact
 buffer before attempting recovery, even when other documents are open.
 Locations returned by the server can be passed directly to another tool,
 including drive paths and UNC shares. For example, pass a definition's
-`document_path` and `range.start` to `references`. Macro expansions can yield
-multiple targets.
+`document_path` and its entire [range string](ANALYSIS.md) as `position`
+to `references`. A point query uses the first endpoint of `"110:4-110:12"`.
+Macro expansions can yield multiple targets.
 Use `hover` on the identifier and check a call outside the enclosing macro
 before choosing a declaration.
 

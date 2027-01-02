@@ -112,7 +112,7 @@ fn main() -> io::Result<()> {
                                 "diagnosticProvider": {"interFileDependencies":true,"workspaceDiagnostics":false},
                                 "documentSymbolProvider": true,
                                 "hoverProvider": true,
-                                "positionEncoding": "utf-8",
+                                "positionEncoding": if std::env::var_os("MOCK_UTF16").is_some() { "utf-16" } else { "utf-8" },
                                 "referencesProvider": true,
                                 "renameProvider": {
                                     "prepareProvider": true

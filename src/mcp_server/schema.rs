@@ -74,45 +74,62 @@ pub struct AnalyzerStatusInput {
     pub document_path: Option<PathBuf>,
 }
 
-/// Zero-based text position.
-///
-/// Accepts either `{"line": 21, "character": 5}` or `"21:5"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Zero-based line and UTF-8 byte column. A range used as a point selects its start.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "PositionInput", into = "String")]
 pub struct TextPosition {
     /// Zero-based line number.
     pub line: u32,
-    /// Zero-based UTF-8 character offset on the line.
+    /// Zero-based UTF-8 byte offset on the line.
     pub character: u32,
 }
 
-impl JsonSchema for TextPosition {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "TextPosition".into()
-    }
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum PositionInput {
+    /// Zero-based line:byte, or a returned range to select its start.
+    Text(#[schemars(regex(pattern = r"^[0-9]+:[0-9]+(-[0-9]+:[0-9]+)?$"))] String),
+    Object {
+        line: u32,
+        character: u32,
+    },
+}
 
-    fn schema_id() -> std::borrow::Cow<'static, str> {
-        concat!(module_path!(), "::TextPosition").into()
-    }
-
-    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "oneOf": [
-                {
-                    "type": "object",
-                    "properties": {
-                        "line": { "type": "integer", "minimum": 0 },
-                        "character": { "type": "integer", "minimum": 0, "description": "UTF-8 byte column." }
-                    },
-                    "required": ["line", "character"],
-                    "additionalProperties": false
-                },
-                {
-                    "type": "string",
-                    "description": "Zero-based line:byte.",
-                    "pattern": "^\\d+:\\d+$"
-                }
-            ]
+impl TextPosition {
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        let invalid = "expected a zero-based line:byte";
+        let (line, column) = text.split_once(':').ok_or(invalid)?;
+        let number = |value: &str| {
+            let value = value.trim();
+            if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            value.parse::<u32>().map_err(|_| invalid)
+        };
+        Ok(Self {
+            line: number(line)?,
+            character: number(column)?,
         })
+    }
+}
+
+impl TryFrom<PositionInput> for TextPosition {
+    type Error = &'static str;
+
+    fn try_from(input: PositionInput) -> Result<Self, Self::Error> {
+        match input {
+            PositionInput::Object { line, character } => Ok(Self { line, character }),
+            PositionInput::Text(text) if text.contains('-') => Ok(TextRange::parse(&text)?.start),
+            PositionInput::Text(text) => Self::parse(&text),
+        }
+    }
+}
+
+impl From<TextPosition> for String {
+    fn from(point: TextPosition) -> Self {
+        format!("{}:{}", point.line, point.character)
     }
 }
 
@@ -135,57 +152,59 @@ pub(super) fn compact_output(schema: &mut serde_json::Map<String, serde_json::Va
     });
 }
 
-impl<'de> serde::Deserialize<'de> for TextPosition {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de;
-
-        struct Visitor;
-
-        impl<'de> de::Visitor<'de> for Visitor {
-            type Value = TextPosition;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str(r#"{"line": N, "character": N} or "line:character""#)
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<TextPosition, E> {
-                let (l, c) = v
-                    .split_once(':')
-                    .ok_or_else(|| de::Error::custom("expected \"line:character\""))?;
-                Ok(TextPosition {
-                    line: l.trim().parse().map_err(de::Error::custom)?,
-                    character: c.trim().parse().map_err(de::Error::custom)?,
-                })
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<TextPosition, A::Error> {
-                #[derive(Deserialize)]
-                struct Obj {
-                    line: u32,
-                    character: u32,
-                }
-                let obj = Obj::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                Ok(TextPosition {
-                    line: obj.line,
-                    character: obj.character,
-                })
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-/// Zero-based text range.
+/// Zero-based, end-exclusive range. Only MCP uses compact coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RangeInput", into = "String")]
 pub struct TextRange {
     /// Inclusive start position.
     pub start: TextPosition,
     /// Exclusive end position.
     pub end: TextPosition,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum RangeInput {
+    /// Inclusive start and exclusive end in zero-based UTF-8 bytes.
+    Text(#[schemars(regex(pattern = r"^[0-9]+:[0-9]+-[0-9]+:[0-9]+$"))] String),
+    Object {
+        start: TextPosition,
+        end: TextPosition,
+    },
+}
+
+impl TextRange {
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        let (start, end) = text.split_once('-').ok_or("expected line:byte-line:byte")?;
+        Self::checked(TextPosition::parse(start)?, TextPosition::parse(end)?)
+    }
+
+    fn checked(start: TextPosition, end: TextPosition) -> Result<Self, &'static str> {
+        if start > end {
+            return Err("range ends before its start");
+        }
+        Ok(Self { start, end })
+    }
+}
+
+impl TryFrom<RangeInput> for TextRange {
+    type Error = &'static str;
+
+    fn try_from(input: RangeInput) -> Result<Self, Self::Error> {
+        match input {
+            RangeInput::Text(text) => Self::parse(&text),
+            RangeInput::Object { start, end } => Self::checked(start, end),
+        }
+    }
+}
+
+impl From<TextRange> for String {
+    fn from(range: TextRange) -> Self {
+        format!(
+            "{}:{}-{}:{}",
+            range.start.line, range.start.character, range.end.line, range.end.character
+        )
+    }
 }
 
 /// Identifies a position within a document.
@@ -227,6 +246,7 @@ pub struct DocumentLocation {
     /// Workspace-relative when the document shares the root volume.
     pub document_path: PathBuf,
     /// Range inside the target document.
+    #[schemars(with = "String")]
     pub range: TextRange,
 }
 
@@ -247,6 +267,7 @@ pub struct HoverSummary {
     pub contents: HoverContent,
     /// Optional source range associated with the hover.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub range: Option<TextRange>,
 }
 
@@ -362,6 +383,7 @@ impl Default for ToolExecutionSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TextEditSummary {
     /// Affected range in the target document.
+    #[schemars(with = "String")]
     pub range: TextRange,
     /// Replacement text.
     pub new_text: String,

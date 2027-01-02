@@ -42,7 +42,7 @@ struct SourceInput {
     document: DocumentInput,
     /// Exact document_symbols name. Add position if the name is ambiguous.
     symbol: Option<String>,
-    /// Point on the declaration name, e.g. location.range.start. Can replace symbol.
+    /// Point on the declaration name or location.range from document_symbols.
     position: Option<TextPosition>,
     /// Copy data.revision when continuing a page.
     revision: Option<String>,
@@ -96,7 +96,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Outline one file. Pass location.range.start as position to read_symbol for a declaration, or call_hierarchy for calls.",
+        description = "Outline one file. Pass location.range as position to read_symbol for a declaration, or call_hierarchy for calls.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -300,7 +300,7 @@ struct Call {
     direction: Direction,
     from: SymbolSummary,
     to: SymbolSummary,
-    from_ranges: Vec<Range>,
+    from_ranges: Vec<TextRange>,
 }
 
 // Bound fan-out for ambiguous selections. Large sets of call sites stay
@@ -321,7 +321,7 @@ fn append_calls(
         direction,
         from: call_symbol(from),
         to: call_symbol(to),
-        from_ranges: sites.to_vec(),
+        from_ranges: sites.iter().copied().map(normalize_range).collect(),
     };
     if ranges.is_empty() {
         out.push(row(&[]));

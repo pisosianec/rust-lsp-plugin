@@ -1,12 +1,18 @@
 # Semantic queries and safe previews
 
 Use the [session lifecycle](README.md#in-process-sessions) and
-[workspace-relative document paths](README.md#navigation-on-windows). A point is a zero-based
-UTF-8 byte column and line, expressed as `"line:byte"` or as a
-`{line, character}` object. Ranges have inclusive `start` and exclusive
-`end`. Use points on identifier tokens. The analyzer can clamp out-of-line
-point columns. Expression selections and preview ranges are checked against
-UTF-8 boundaries.
+[workspace-relative document paths](README.md#navigation-on-windows).
+Coordinates are zero-based. Columns count UTF-8 bytes. MCP returns a point
+as `"110:4"` and a range as `"110:4-110:12"` with an exclusive end.
+Pass a returned range directly to `range` or as an item in `selections`.
+In a `position` field the same string selects its start. For a declaration
+use the identifier's `location.range`, since the full `range` can begin
+with comments.
+
+Clients that previously read `range.start.line` must parse the string or
+pass it through unchanged. Inputs still accept `{line, character}` points
+and `{start, end}` ranges. The analyzer can clamp out-of-line point columns.
+Expression selections and preview ranges are checked against UTF-8 boundaries.
 
 ## Choosing a tool
 
@@ -32,7 +38,7 @@ Example batch arguments
 {
   "workspace_root": "D:/demo",
   "items": [
-    {"method":"hover","document_path":"src/lib.rs","range":{"start":"4:8","end":"4:17"}},
+    {"method":"hover","document_path":"src/lib.rs","range":"4:8-4:17"},
     {"method":"definitions","document_path":"src/main.rs","position":"7:12"},
     {"method":"type_definitions","document_path":"src/lib.rs","position":"4:8"}
   ]
@@ -42,7 +48,7 @@ Example batch arguments
 ### Reading a declaration
 
 Pass an exact outline name or a point on the declaration name. For duplicate
-names pass `position` from `document_symbols` → `location.range.start`.
+names pass `location.range` from `document_symbols` as `position`.
 The analyzer's full declaration range includes attached line, block and doc
 comments and outer attributes. Flat symbol lists lack a reliable body range.
 

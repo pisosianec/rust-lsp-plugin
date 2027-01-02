@@ -172,7 +172,7 @@ pub(super) fn edits(
         for edit in change.edits {
             items.push(json!({
                 "document_path":path, "version":doc.version,
-                "range":edit.range, "new_text":edit.new_text
+                "range":normalize_range(edit.range), "new_text":edit.new_text
             }));
         }
     }

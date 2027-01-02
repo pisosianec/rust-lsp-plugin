@@ -187,6 +187,39 @@ fn normalized_location_shape_stays_path_based() {
 
     let json = serde_json::to_value(location).expect("location json");
     assert_eq!(json["document_path"], json!("/workspace/src/lib.rs"));
-    assert_eq!(json["range"]["start"]["line"], json!(4));
-    assert_eq!(json["range"]["end"]["character"], json!(14));
+    assert_eq!(json["range"], "4:8-4:14");
+}
+
+#[test]
+fn compact_ranges_round_trip_as_ranges_or_start_positions() {
+    let encoded = json!("110:4-120:15");
+    let range: TextRange = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&range).unwrap(), encoded);
+    let point: TextPosition = serde_json::from_value(encoded).unwrap();
+    assert_eq!(range.start, point);
+    assert_eq!(
+        serde_json::from_value::<TextPosition>(json!(" 110 : 4 ")).unwrap(),
+        point
+    );
+    assert_eq!(serde_json::to_value(point).unwrap(), "110:4");
+    let legacy = json!({"start":{"line":110,"character":4},"end":"120:15"});
+    assert_eq!(serde_json::from_value::<TextRange>(legacy).unwrap(), range);
+    assert!(serde_json::from_value::<TextRange>(json!("0:0-0:0")).is_ok());
+    for bad in [
+        "1:0-0:0",
+        "1:0-1",
+        "1:1-1:2-1:3",
+        "1:0-",
+        "1:0-1:4294967296",
+        "1:0-+1:0",
+    ] {
+        assert!(
+            serde_json::from_value::<TextRange>(json!(bad)).is_err(),
+            "{bad}"
+        );
+        assert!(
+            serde_json::from_value::<TextPosition>(json!(bad)).is_err(),
+            "{bad}"
+        );
+    }
 }

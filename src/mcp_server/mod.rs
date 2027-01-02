@@ -259,7 +259,10 @@ impl RustAnalyzerMcpServer {
         F: FnOnce(&WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
         self.state
-            .read(root, f)
+            .read(root, move |session| {
+                query::require_utf8(session)?;
+                f(session)
+            })
             .await
             .map_err(|error| error.with_operation(operation).into())
     }
@@ -1001,7 +1004,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
             protocol_version: ProtocolVersion::default(),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             instructions: Some(
-                "Call warm_workspace once per absolute workspace_root and continue work. Use document paths relative to that root, including in batches and edits."
+                "Call warm_workspace once per absolute workspace_root and continue work. Use relative document paths. Ranges are zero-based line:byte-line:byte (UTF-8, end exclusive). Pass a range as position to use its start."
                     .into(),
             ),
             server_info: rmcp::model::Implementation::from_build_env(),
