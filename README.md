@@ -404,6 +404,21 @@ When the host sets `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR`, forward
 those names in the Codex MCP server's `env_vars`. After restarting the server,
 check `OUT_DIR` in `analyzer_status` for a crate with a build script.
 
+## MCP contracts
+
+[ToolId](src/mcp_server/tool.rs) maps handler names to operation identifiers,
+execution limits and tool annotations. Register each handler in its router
+and in that enum. The registry test checks both directions.
+
+Compose [requests](src/mcp_server/input.rs) from the workspace, selector,
+paging and tool options. Serde flattens the shared fields on the wire.
+For results, build the full Rust value and implement
+[`Compact`](src/mcp_server/output.rs) for its alternate representation.
+[Pagination](src/mcp_server/query.rs) runs before grouping so both views
+use the same cursor. Generate the output schema from the same types.
+Run [catalog checks](tests/mcp_server_runtime.rs) and
+[wire tests](tests/server_read_only_tools.rs) when changing a contract.
+
 ## Build and verify
 
 Initialize the pinned desktop library with

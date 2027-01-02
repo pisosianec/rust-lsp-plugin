@@ -21,6 +21,10 @@ selects the response shape independently of `full` on status or graph
 queries and `compact` on references. Both views share the same snapshots,
 limits, page boundaries and error handling. No cross-request cache is needed.
 
+Use the fields advertised by `tools/list`. Unknown arguments and conflicting
+selectors return `invalid_input`. Omit unused selectors. In a batch, set
+`detail` once on the outer request.
+
 * Use `loc` in place of `document_path`. Supply a path alone for file
   operations. Point queries accept `path>line:byte` or `path>range` and
   use the first endpoint. For expression hover, pass a separate `range`.
