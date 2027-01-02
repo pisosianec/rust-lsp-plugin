@@ -3,7 +3,6 @@
 
 mod actions;
 mod preview;
-mod snapshot;
 #[cfg(test)]
 mod tests;
 

@@ -119,7 +119,7 @@ LEGACY = set("""
     close_document rename_symbol reload_workspace rebuild_proc_macros
 """.split())
 ADDITIONS = set("""
-    batch implementations type_definitions document_symbols call_hierarchy
+    batch implementations type_definitions document_symbols read_symbol call_hierarchy
     diagnostics code_actions resolve_code_action ssr expand_macro related_tests
     view_crate_graph view_hir view_mir
 """.split())
@@ -281,7 +281,14 @@ def fixture(binary, root):
     source = root / "src/lib.rs"
     other = root / "src/extra.rs"
     source.write_text(FIXTURE, encoding="utf-8")
-    other.write_text("fn more() -> i32 { super::leaf(3) }\n", encoding="utf-8")
+    documented = (
+        "// Keep the two cases separate.\n"
+        "/// Computes café.\n"
+        "/* Adjacent block. */\n"
+        "#[allow(dead_code)]\n"
+        "fn more() -> i32 { super::leaf(3) }"
+    )
+    other.write_text("// Unrelated header.\n\n" + documented + "\n", encoding="utf-8", newline="\n")
     original = source.read_bytes(), other.read_bytes()
     doc = dict(document_path=str(source))
     provider = point(source, "trait Provider", "Provider")
@@ -303,6 +310,22 @@ def fixture(binary, root):
         assert any(r["from"]["name"] == "top" for r in edges), edges
         assert any(r["to"]["name"] == "leaf" and len(r["from_ranges"]) == 2 for r in edges), edges
         assert c.call("document_symbols", limit=3, **doc)["page"]["next_offset"] == 3
+        lookup = dict(document_path="src/extra.rs", symbol="more")
+        first_page = c.call("read_symbol", limit=40, **lookup)
+        assert first_page["data"]["text"] == documented.splitlines(keepends=True)[0], first_page
+        continuation = dict(offset=first_page["page"]["next_offset"], revision=first_page["data"]["revision"])
+        rest = c.call("read_symbol", **lookup, **continuation)
+        assert first_page["data"]["text"] + rest["data"]["text"] == documented
+        assert rest["data"]["document_path"] == "src/extra.rs" and not rest["page"]["truncated"]
+        assert c.call("read_symbol", **middle)["data"]["text"].startswith("pub fn middle")
+        rejected(lambda: c.call("read_symbol", symbol="Provider", **doc), "invalid_input")
+        assert c.call("read_symbol", symbol="Provider", **provider)["data"]["text"].startswith("pub trait Provider")
+        overlay = dict(document_path="src/extra.rs")
+        c.call("open_document", text=documented.replace("café", "changed"), **overlay)
+        rejected(lambda: c.call("read_symbol", **lookup, **continuation), "invalid_input", "not_ready")
+        assert "changed" in c.call("read_symbol", **lookup)["data"]["text"]
+        c.call("close_document", **overlay)
+        print("symbol comments, attributes, ambiguity and stale pages passed")
         assert c.call("type_definitions", **local)["data"][0]["range"]["start"]["line"] == 15
         start = position(source, "café.0", "café")
         line, col = map(int, start.split(":"))

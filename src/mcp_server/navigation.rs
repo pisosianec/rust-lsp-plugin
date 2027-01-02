@@ -1,6 +1,7 @@
 //! Read-only navigation. Keep compound requests on a single workspace view.
 
 mod implementations;
+mod source;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,20 @@ struct ImplementationsInput {
 struct SymbolsInput {
     #[serde(flatten)]
     document: DocumentInput,
+    #[serde(flatten)]
+    page: Page,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SourceInput {
+    #[serde(flatten)]
+    document: DocumentInput,
+    /// Exact document_symbols name. Add position if the name is ambiguous.
+    symbol: Option<String>,
+    /// Point on the declaration name, e.g. location.range.start. Can replace symbol.
+    position: Option<TextPosition>,
+    /// Copy data.revision when continuing a page.
+    revision: Option<String>,
     #[serde(flatten)]
     page: Page,
 }
@@ -81,7 +96,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "List document symbols in source order. Each location selects the name, range covers the declaration.",
+        description = "Outline one file. Pass location.range.start as position to read_symbol for a declaration, or call_hierarchy for calls.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -103,7 +118,41 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Show direct callers and callees. Call sites in from_ranges belong to the caller's file.",
+        description = "Read one Rust declaration with attached comments and attributes by symbol or position. Continue with page.next_offset and data.revision. Limit is in UTF-8 bytes (4096 default, 8192 max).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_symbol(
+        &self,
+        params: Parameters<SourceInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let SourceInput {
+            document,
+            symbol,
+            position,
+            revision,
+            page,
+        } = params.0;
+        let path = checked_document_path(document.document_path)?;
+        self.query(document.workspace_root, "read_symbol", move |s| {
+            source::read(
+                s,
+                &path,
+                symbol.as_deref(),
+                position.map(to_lsp_position),
+                revision.as_deref(),
+                page,
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Trace a function's direct callers (incoming) or callees (outgoing). Use references for non-call uses. Sites in from_ranges belong to the caller.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

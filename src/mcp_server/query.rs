@@ -174,11 +174,32 @@ impl Page {
     }
 
     pub(super) fn text(self, text: &str) -> Result<(&str, Value), Failure> {
-        let (start, end) = self.bounds(text.len(), 16 * 1024, 64 * 1024)?;
+        self.text_page(text, 16 * 1024, 64 * 1024, false)
+    }
+
+    pub(super) fn source(self, text: &str) -> Result<(&str, Value), Failure> {
+        self.text_page(text, 4096, 8192, true)
+    }
+
+    fn text_page(
+        self,
+        text: &str,
+        default: usize,
+        max: usize,
+        prefer_lines: bool,
+    ) -> Result<(&str, Value), Failure> {
+        let (start, end) = self.bounds(text.len(), default, max)?;
         if !text.is_char_boundary(start) {
             return Err(invalid("offset inside UTF-8 character"));
         }
-        let end = text.floor_char_boundary(end);
+        let mut end = text.floor_char_boundary(end);
+        // A long single line must still make progress at a UTF-8 boundary.
+        if prefer_lines
+            && end < text.len()
+            && let Some(newline) = text[start..end].rfind('\n')
+        {
+            end = start + newline + 1;
+        }
         if start == end && start < text.len() {
             return Err(invalid("limit is smaller than the next UTF-8 character"));
         }
@@ -238,6 +259,35 @@ mod tests {
         assert!(page(0, 0).text(s).is_err());
         assert!(page(usize::MAX, 2).text(s).is_err());
         assert!(page(s.len(), 1).text(s).unwrap().1["next_offset"].is_null());
+    }
+
+    #[test]
+    fn source_pages_keep_complete_lines_and_advance_on_long_utf8_lines() {
+        let text = "a\r\n🦀🦀\nlast";
+        let mut page = Page {
+            offset: 0,
+            limit: Some(7),
+        };
+        let (first, meta) = page.source(text).unwrap();
+        assert_eq!(first, "a\r\n");
+        assert_eq!(meta["next_offset"], 3);
+        page.offset = 3;
+        assert_eq!(page.source(text).unwrap().0, "🦀");
+        page.offset = 4;
+        assert!(page.source(text).is_err());
+        let long = "x".repeat(9000);
+        assert_eq!(Page::default().source(&long).unwrap().0.len(), 4096);
+        assert_eq!(
+            Page {
+                offset: 0,
+                limit: Some(usize::MAX)
+            }
+            .source(&long)
+            .unwrap()
+            .0
+            .len(),
+            8192
+        );
     }
 
     #[test]

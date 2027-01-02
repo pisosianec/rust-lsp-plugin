@@ -1,0 +1,80 @@
+//! Rust-analyzer attaches comments and attributes to the full declaration range.
+
+use super::*;
+use crate::mcp_server::snapshot::{Snapshot, fingerprint};
+
+pub(super) fn read(
+    session: &WorkspaceSession,
+    path: &Path,
+    name: Option<&str>,
+    position: Option<Position>,
+    revision: Option<&str>,
+    page: Page,
+) -> ResultOf<Value> {
+    if name.is_none() && position.is_none() || name.is_some_and(|n| n.trim().is_empty()) {
+        return Err(invalid(
+            "provide a symbol name or a position on its declaration",
+        ));
+    }
+    if page.offset != 0 && revision.is_none() {
+        return Err(invalid("continue with data.revision and page.next_offset"));
+    }
+    let document = Snapshot::capture(session, path, None)?;
+    if let Some(point) = position {
+        byte_offset(&document.text, point)?;
+    }
+    require(session, "documentSymbolProvider")?;
+    let symbols = outline(
+        &document.path,
+        session.document_symbols_for(document.id.clone())?,
+    );
+    document.check_unchanged()?;
+    let symbol = select(&symbols, name, position)?;
+    let start = byte_offset(&document.text, to_lsp_position(symbol.range.start))?;
+    let end = byte_offset(&document.text, to_lsp_position(symbol.range.end))?;
+    let source = document
+        .text
+        .get(start..end)
+        .filter(|source| !source.is_empty())
+        .ok_or_else(|| protocol("invalid declaration range from analyzer"))?;
+    let key = format!("{:016x}", fingerprint((document.fingerprint(), start, end)));
+    if revision.is_some_and(|expected| expected != key) {
+        return Err(invalid(
+            "symbol or document changed, restart from offset zero without revision",
+        ));
+    }
+    let (text, page) = page.source(source)?;
+    Ok(json!({"data":{
+        "document_path":document.path, "symbol":symbol.name, "range":symbol.range,
+        "source":document.source(), "version":document.version, "revision":key, "text":text
+    }, "page":page}))
+}
+
+fn select<'a>(
+    symbols: &'a [OutlineSymbol],
+    name: Option<&str>,
+    position: Option<Position>,
+) -> ResultOf<&'a OutlineSymbol> {
+    let mut matches = symbols.iter().filter(|symbol| {
+        let range = &symbol.location.range;
+        name.is_none_or(|name| symbol.name == name)
+            && position.is_none_or(|at| {
+                to_lsp_position(range.start) <= at && at < to_lsp_position(range.end)
+            })
+    });
+    let found = matches.next().ok_or_else(|| {
+        invalid("no matching declaration, use document_symbols to find its name and position")
+    })?;
+    if matches.next().is_some() {
+        return Err(invalid(
+            "ambiguous symbol, pass position from document_symbols",
+        ));
+    }
+    // Flat SymbolInformation can point to a different file or just the name.
+    if found.depth.is_none() {
+        return Err(unsupported(
+            "read_symbol requires hierarchical document symbols",
+        ));
+    }
+    Ok(found)
+}

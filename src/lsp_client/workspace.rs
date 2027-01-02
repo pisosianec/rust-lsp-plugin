@@ -724,10 +724,17 @@ impl WorkspaceSession {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<Option<DocumentSymbolResponse>, WorkspaceSessionError> {
+        self.document_symbols_for(self.text_document_identifier(path)?)
+    }
+
+    pub(crate) fn document_symbols_for(
+        &self,
+        text_document: TextDocumentIdentifier,
+    ) -> Result<Option<DocumentSymbolResponse>, WorkspaceSessionError> {
         self.typed_request(
             "textDocument/documentSymbol",
             DocumentSymbolParams {
-                text_document: self.text_document_identifier(path)?,
+                text_document,
                 work_done_progress_params: Default::default(),
                 partial_result_params: Default::default(),
             },

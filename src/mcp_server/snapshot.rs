@@ -1,9 +1,15 @@
+//! Bind a sequence of analyzer queries to the saved or private source being read.
+
+use super::query::*;
 use super::*;
 use lsp_types::TextDocumentIdentifier;
 use std::borrow::Cow;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
+use std::time::SystemTime;
+
+type QueryResult<T> = Result<T, WorkspaceSessionError>;
 
 const MAX_SAVED_BYTES: usize = 8 * 1024 * 1024;
 

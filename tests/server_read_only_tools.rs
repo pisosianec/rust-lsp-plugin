@@ -49,6 +49,7 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
         "definitions",
         "references",
         "workspace_symbols",
+        "read_symbol",
         "analyzer_status",
         "view_syntax_tree",
         "expand_macro",
@@ -285,6 +286,29 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
         }),
     )?;
     assert_eq!(full["structuredContent"]["data"]["status"], "workspace");
+
+    let source = "\nfn answer() -> u32 {\n    42\n}\n";
+    let opened = call_tool(
+        &mut stdin,
+        &mut stdout,
+        21,
+        "open_document",
+        json!({"workspace_root":workspace_root, "document_path":"src/lib.rs", "text":source}),
+    )?;
+    let mut request = json!({
+        "workspace_root":workspace_root, "symbol":"answer", "limit":23,
+        "document_path":opened["structuredContent"]["data"]["document_path"]
+    });
+    let first = call_tool(&mut stdin, &mut stdout, 22, "read_symbol", request.clone())?;
+    let first = &first["structuredContent"];
+    assert_eq!(first["data"]["text"], "fn answer() -> u32 {\n");
+    assert_eq!(first["data"]["source"], "buffer");
+    assert_eq!(first["data"]["document_path"], "src/lib.rs");
+    request["offset"] = first["page"]["next_offset"].clone();
+    request["revision"] = first["data"]["revision"].clone();
+    let last = call_tool(&mut stdin, &mut stdout, 23, "read_symbol", request)?;
+    assert_eq!(last["structuredContent"]["data"]["text"], "    42\n}");
+    assert_eq!(last["structuredContent"]["page"]["truncated"], false);
 
     drop(stdin);
     wait_for_exit(&mut child, Duration::from_secs(2))?;

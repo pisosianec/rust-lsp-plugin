@@ -11,6 +11,7 @@ mod paths;
 mod query;
 mod registry;
 mod schema;
+mod snapshot;
 
 use crate::lsp_client::session::HostShutdown;
 use crate::lsp_client::workspace::CargoSettings;

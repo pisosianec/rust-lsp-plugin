@@ -119,7 +119,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "List statically related tests without running them. Indirect calls may be missed.",
+        description = "Find focused tests for a changed Rust symbol before choosing filters. Static candidates only. Also check indirect and generated coverage. Runs no tests.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -224,7 +224,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "List references including declarations. Compact mode adds source context. Page by references.",
+        description = "List all uses and the declaration. Compact groups by file with source lines. For direct callers and callees use call_hierarchy.",
         output_schema = rmcp::handler::server::tool::cached_schema_for_type::<Paged<Vec<references::Reference>>>(),
         annotations(
             title = "References",

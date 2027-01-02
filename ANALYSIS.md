@@ -16,6 +16,7 @@ UTF-8 boundaries.
 | What is this expression? | Give `hover` either `position` or a nonempty `range`. |
 | What do several points resolve to? | `batch` accepts 1–32 mixed queries under one workspace root. Each has a method, document path, position or hover range, and optional page. Results follow input order. Any failure fails the batch. |
 | What does a file contain? | `document_symbols` returns a flat outline with name selection, full range and, when available, depth, detail and parent. |
+| What does one declaration do? | Use [`read_symbol`](#reading-a-declaration) for the source including attached comments and attributes. |
 | Who calls this and what does it call? | `call_hierarchy` accepts `incoming`, `outgoing` or the default `both` as direction. Each edge contains caller, callee and call sites in the caller. Up to eight prepared roots, indicated by `roots_truncated`. Long site lists continue in groups of 64. |
 | Where is it referenced? | `references` includes the declaration. Set `compact: true` for file groups, enclosing symbols and source lines. Paging counts hits, with at most 100 hits and 16 files. Each snippet flags truncation. Grouping requires extra requests per file. |
 | What implements this? | Start with `implementations` in default `fast` mode. For local implementations, set `mode: "extended"`. Inspect `limitations` even when the page is complete. |
@@ -31,12 +32,31 @@ Example batch arguments
 {
   "workspace_root": "D:/demo",
   "items": [
-    {"method":"hover","document_path":"D:/demo/src/lib.rs","range":{"start":"4:8","end":"4:17"}},
-    {"method":"definitions","document_path":"D:/demo/src/main.rs","position":"7:12"},
-    {"method":"type_definitions","document_path":"D:/demo/src/lib.rs","position":"4:8"}
+    {"method":"hover","document_path":"src/lib.rs","range":{"start":"4:8","end":"4:17"}},
+    {"method":"definitions","document_path":"src/main.rs","position":"7:12"},
+    {"method":"type_definitions","document_path":"src/lib.rs","position":"4:8"}
   ]
 }
 ```
+
+### Reading a declaration
+
+Pass an exact outline name or a point on the declaration name. For duplicate
+names pass `position` from `document_symbols` → `location.range.start`.
+The analyzer's full declaration range includes attached line, block and doc
+comments and outer attributes. Flat symbol lists lack a reliable body range.
+
+```json
+{"workspace_root":"D:/demo","document_path":"src/lib.rs","symbol":"schedule"}
+```
+
+`data.text` comes from the open buffer or the checked saved file. The full
+declaration is identified by `data.range`. Each page defaults to 4096 UTF-8
+bytes and accepts up to 8192. Pages end at a newline when possible. A long
+line can span pages at character boundaries. To continue, repeat the selector
+with `offset` set to `page.next_offset` and `revision` set to `data.revision`.
+If the revision changes, discard earlier pages and start again without either
+field. If the client clips a result, retry that page with a smaller `limit`.
 
 ### Extended implementation search
 
@@ -104,7 +124,7 @@ Cargo and Clippy workflow. See [Cargo settings](README.md#workspace-cargo-settin
 Paged payloads have `data`, `execution` and `page`. Use the same arguments
 and set `offset` to `page.next_offset` while `page.truncated` is true.
 Complete short legacy calls can omit page metadata. `limit` is in items
-(default 100, maximum 500, 128 KiB per collection) or UTF-8 bytes (default
+(default 100, maximum 500, 128 KiB per collection before shortening paths) or UTF-8 bytes (default
 16 KiB, maximum 64 KiB, full status defaults to 64 KiB). A text page ends
 at a character boundary. Oversized indivisible items return errors.
 Pages recompute results on the selected analyzer. Restart paging if inputs
