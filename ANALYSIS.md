@@ -39,6 +39,11 @@ selectors return `invalid_input`. Omit unused selectors. In a batch, set
   selectors. A missing source and version on a document read means saved
   text. Open buffers keep their source and version. Preview edits, revision
   keys, limitations, incomplete results and continuation cursors remain visible.
+* When filtering a reply locally, replace only the displayed rows. Keep
+  `incomplete`, `reliable`, `page` and any revision or preview ID. For example,
+  use `{...result, data: result.data.filter(matches)}` on a list. An empty
+  filtered page can still have a continuation. Follow the original cursor
+  with the same selector and filters before claiming complete coverage.
 
 For example, a definition result can feed a references request.
 
@@ -61,17 +66,33 @@ For example, a definition result can feed a references request.
 | Where is a symbol or its type defined? | `definitions` and `type_definitions` return file locations. |
 | What is this expression? | Give `hover` either `position` or a nonempty `range`. |
 | What do several points resolve to? | `batch` accepts 1–32 mixed queries under one workspace root. Each has a method, document path, position or hover range, and optional page. Results follow input order. Any failure fails the batch. |
-| What does a file contain? | `document_symbols` gives name, kind, `at` and nested depth. Parents already visible in the outline are omitted. Use `detail: "full"` for name and declaration ranges, parent and analyzer detail. |
+| What does a file contain? | [Filter the outline](#filtering-an-outline) with `document_symbols`. Use `detail: "full"` for name and declaration ranges, parent and analyzer detail. |
 | Which macros can I reuse? | Use [macro search](#macro-search) with `kind: "macro"` on `workspace_symbols` or `document_symbols`. |
 | What does one declaration do? | Use [`read_symbol`](#reading-a-declaration) for the source including attached comments and attributes. |
 | Who calls this and what does it call? | `call_hierarchy` groups by `root`. Use `in` (incoming), `out` (outgoing) or the default `both`. Long names still work. Each peer's `sites` are ranges in the caller. Up to eight prepared roots, indicated by `roots_truncated`. Long site lists continue in groups of 64. |
 | Where is it referenced? | `references` maps file paths to ranges including the declaration. Set `compact: true` for `at`, enclosing symbols and source lines. This option requires extra requests per file and limits pages to 100 hits and 16 files. Each snippet flags truncation. |
 | What implements this? | Start with `implementations` in default `fast` mode. For local implementations, set `mode: "extended"`. Inspect `limitations` even when the page is complete. |
 | What did the macro generate? | `expand_macro` returns the macro name and an expansion page, or null. Optional case-sensitive literal `search` filters lines and prefixes their original zero-based numbers. Offsets then address that filtered text. |
-| What tests reference the point? | `related_tests` returns static candidates with labels, kinds and available locations. It can miss indirect or generated calls. No tests run. |
+| What tests reference the point? | [`related_tests`](#related-tests) combines analyzer candidates with direct references inside individual tests. No tests run. |
 | Which crates depend on which? | `view_crate_graph` returns crates and outgoing dependency IDs. Use IDs within the same graph since names can repeat. `full: true` includes external crates. `format: "dot"` returns the original graph, including on unknown DOT dialects. |
 | How did the analyzer lower this code? | `view_hir` and `view_mir` return text. Point inside a function body. A non-lowerable position can return an explanatory string. |
 | What is the analyzer doing? | `analyzer_status` keeps the status string and summarizes settings by default. `full: true` returns the detailed report, which can include environment and build paths. Keep it private. |
+
+### Filtering an outline
+
+`document_symbols` combines filters before paging. `name` matches a
+case-sensitive literal substring. `kind` accepts a single kind or a nonempty
+list of alternatives, using compact or full names. Macro declarations are
+classified separately from functions. `depth` matches exactly and
+`max_depth` is inclusive. Top-level items have depth zero. A depth filter
+skips flat analyzer entries of unknown depth and sets `incomplete`.
+
+```json
+{"workspace_root":"D:/demo","loc":"src/lib.rs","name":"load","kind":["fn","method"],"max_depth":1}
+```
+
+The compact outline omits depth zero and parents already visible on that page.
+Pass `at` directly as `position` in the same file.
 
 ### Macro search
 
@@ -105,22 +126,45 @@ exceeds 4,096 files or 64 MiB of source. A stale snapshot can return `not_ready`
 
 ### Reading a declaration
 
-Pass an exact outline name or a point on the declaration name. For duplicate
-names pass `at` from `document_symbols` as `position`.
+Pass an exact outline name or a point on the declaration name. Ambiguous
+names return `invalid_input` with up to eight entries in
+`error.data.details.candidates`, plus `total` and `truncated`. Retry with a
+candidate's `loc` instead of the original selector. For more choices, filter
+the file outline by name.
 The analyzer's full declaration range includes attached line, block and doc
 comments and outer attributes. Flat symbol lists lack a reliable body range.
 
 ```json
-{"workspace_root":"D:/demo","document_path":"src/lib.rs","symbol":"schedule"}
+{"workspace_root":"D:/demo","document_path":"src/lib.rs","symbol":"schedule","mode":"signature"}
 ```
 
+`mode: "body"` (default) reads the complete declaration. `mode: "signature"`
+keeps attached comments, outer attributes and the original declaration header,
+including generics and where clauses. It omits braced bodies, macro bodies
+and constant, static and discriminant initializers. Bodyless declarations
+keep their original spelling. Use body mode for incomplete Rust syntax.
+
 `data.text` comes from the open buffer or the checked saved file. The full
-declaration is identified by `data.range`. Each page defaults to 4096 UTF-8
+declaration is identified by `data.range` in both modes. Page offsets apply
+to the selected text and the revision binds the mode. Each page defaults to 4096 UTF-8
 bytes and accepts up to 8192. Pages end at a newline when possible. A long
 line can span pages at character boundaries. To continue, repeat the selector
 with `offset` set to `page.next_offset` and `revision` set to `data.revision`.
 If the revision changes, discard earlier pages and start again without either
 field. If the client clips a result, retry that page with a smaller `limit`.
+
+### Related tests
+
+`related_tests` combines the analyzer's static candidates with individual
+Cargo tests whose runnable ranges contain references to the selected symbol.
+It checks up to 16 referenced Rust files per query, prioritizing `tests/`,
+`tests.rs` and `*_tests.rs`. This includes inline tests. A reference in a
+helper or module import alone does not select an entire suite.
+
+Results contain labels, kinds and available locations. Commands, arguments
+and environments are omitted. Identical located candidates merge before
+paging. Keep `incomplete: true` even on the last page. Check indirect,
+generated and feature-gated coverage separately.
 
 ### Extended implementation search
 

@@ -488,7 +488,8 @@ python CiCd run cargo test --locked --offline --manifest-path "$plugin/Cargo.tom
 
 The fixture checks [macro discovery](ANALYSIS.md#macro-search) across local crates,
 [compact multi-file diagnostics](ANALYSIS.md#diagnostics-and-refactoring),
-symbol reads with comments, attributes and stale pages,
+filtered outlines, signature and body pages, ambiguous locations,
+stale revisions, test references across files,
 five indexed implementations and three local ones, a
 disabled scope, multi-file SSR, UTF-8, lazy resolution, stale buffers and
 disabled diagnostics. The VkZ run reports wire sizes, client encoding costs,
