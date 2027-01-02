@@ -1332,6 +1332,40 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
 
 #[cfg(windows)]
 #[tokio::test]
+#[ignore = "checks the real one-minute Windows pressure deadline"]
+async fn low_memory_pressure_reaches_the_idle_monitor() -> Result<(), Box<dyn Error>> {
+    let root = create_temp_workspace("low-memory-pressure");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let host = RustAnalyzerMcpServer::with_shutdown(stop.clone());
+    host.state().set_workspace_session_config(mock_config());
+    // No ordinary idle timeout. Only the pressure signal can evict this session.
+    host.state().monitor_mock_idle(stop.clone());
+    let mut client = Connection::connect(host.new_client()).await;
+    client.analyzer(&root).await;
+    let last_use = tokio::time::Instant::now();
+    for seconds in [5, 30] {
+        tokio::time::sleep_until(last_use + Duration::from_secs(seconds)).await;
+        host.state().simulate_memory_notification(Some((768, 8499)));
+    }
+    tokio::time::sleep_until(last_use + Duration::from_secs(55)).await;
+    assert_eq!(
+        client.tool("analyzer_metrics", json!({})).await["data"]["idle_evictions"],
+        0
+    );
+    tokio::time::sleep_until(last_use + Duration::from_secs(63)).await;
+    assert_eq!(
+        client.tool("analyzer_metrics", json!({})).await["data"]["idle_evictions"],
+        1
+    );
+    client.disconnect().await;
+    stop.cancel();
+    drop(host);
+    remove_temp_workspace(&root);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn low_memory_kills_all_analyzers_and_cancels_calls_until_recovery()
 -> Result<(), Box<dyn Error>> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -1375,12 +1409,27 @@ async fn low_memory_kills_all_analyzers_and_cancels_calls_until_recovery()
         })
         .collect();
     assert_eq!(handles.len(), 3);
-    let signal = |low| {
+    let signal = |available| {
         let state = host.state();
-        tokio::task::spawn_blocking(move || state.simulate_low_memory(low))
+        tokio::task::spawn_blocking(move || state.simulate_memory_notification(available))
     };
+    // A signaled event with 4.5 GiB of usable RAM and 8.3 GiB of commit
+    // headroom must leave both the in-flight requests and the editor alive.
+    for available in [(4608, 8499), (4608, 8499), (768, 8499), (768, 8499)] {
+        signal(Some(available)).await?;
+        let reply = editor.call("analyzer_metrics", json!({})).await;
+        assert!(reply["result"].is_object(), "{reply}");
+    }
+    for handle in &handles {
+        // SAFETY: the observed process handle stays open for this wait.
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+            windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        );
+    }
     tokio::time::timeout(Duration::from_secs(5), async {
-        signal(true).await.unwrap();
+        // A single critical sample must stop even the busy analyzers.
+        signal(Some((256, 8499))).await.unwrap();
         for reply in [
             reader.receive().await,
             loader.receive().await,
@@ -1407,7 +1456,8 @@ async fn low_memory_kills_all_analyzers_and_cancels_calls_until_recovery()
             .count(),
         2
     );
-    signal(false).await?;
+    // Recovery must be detected even if the notification remains signaled.
+    signal(Some((768, 8499))).await?;
     reader.analyzer(&root).await;
     assert_eq!(
         editor.tool("replace_document", edit).await["data"]["version"],

@@ -159,11 +159,21 @@ analyzer's tracked documents are restored on demand.
 
 On Windows both kinds of hosts subscribe to
 [`LowMemoryResourceNotification`](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-creatememoryresourcenotification).
-When Windows signals low physical memory, the host terminates its analyzers,
-including private sessions and launches in progress. Active and incoming
-tool calls return `low memory` (`cancelled`, code `-32800`, no automatic retry).
-Connections stay open. After the signal clears, a new request can start an
-analyzer and restore tracked documents. Interrupted calls are never replayed.
+While the event is signaled, the host checks available RAM (including reclaimable
+standby pages) and remaining system commit every 250 ms using
+[`GetPerformanceInfo`](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-performance_information).
+The smaller reserve determines the response.
+
+* Above 1 GiB, the signal has no effect.
+* Above 256 MiB and up to 1 GiB, the host applies the same one-minute idle cap
+  as `pressure`. Active work continues.
+* At 256 MiB or less, the host immediately terminates all its analyzers,
+  including private sessions and launches in progress. Active and incoming
+  tool calls return `low memory` (`cancelled`, code `-32800`, no automatic retry).
+
+Connections stay open. A cleared signal, an unavailable sample or recovery of
+both reserves above 256 MiB allows new calls to start analyzers and restore
+tracked documents. Interrupted calls are never replayed.
 
 Discovery walks the launch ancestry through wrappers, checking the Windows
 session, process creation order and liveness on open handles. It accepts
@@ -452,6 +462,7 @@ cargo fmt --all --check
 cargo test --locked
 cargo test --locked --all-features
 cargo test --locked --test mcp_server_runtime pressure_cli_reaches -- --ignored
+cargo test --locked --test server_registry low_memory_pressure_reaches -- --ignored
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo build --locked --release --bin rust-lsp-plugin

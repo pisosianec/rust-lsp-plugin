@@ -46,7 +46,21 @@ impl ServerState {
         if let Err(error) = self.watch_memory(stop.clone()) {
             eprintln!("Cannot monitor low memory: {error}");
         }
-        let path = marker();
+        self.start_idle_monitor(limit, stop, marker());
+    }
+
+    /// Exercise idle sweeps using only notifications injected into this host.
+    #[cfg(all(windows, feature = "e2e-test"))]
+    pub fn monitor_mock_idle(self: Arc<Self>, stop: CancellationToken) {
+        self.start_idle_monitor(None, stop, None);
+    }
+
+    fn start_idle_monitor(
+        self: Arc<Self>,
+        limit: Option<Duration>,
+        stop: CancellationToken,
+        path: Option<PathBuf>,
+    ) {
         let mut previous = stamp(path.as_deref());
         let period = limit.map(|idle| idle.min(Duration::from_secs(30)));
         let mut swept = Instant::now();
