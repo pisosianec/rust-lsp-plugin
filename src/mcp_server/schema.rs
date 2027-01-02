@@ -60,7 +60,7 @@ pub struct WorkspaceRootInput {
 pub struct DocumentInput {
     /// Absolute path to the workspace root managed by the server.
     pub workspace_root: PathBuf,
-    /// Absolute path to the target document.
+    /// Path relative to workspace_root, or absolute.
     pub document_path: PathBuf,
 }
 
@@ -69,7 +69,7 @@ pub struct DocumentInput {
 pub struct AnalyzerStatusInput {
     /// Absolute path to the workspace root managed by the server.
     pub workspace_root: PathBuf,
-    /// Optional absolute path to the target document.
+    /// Optional path relative to workspace_root, or absolute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_path: Option<PathBuf>,
 }
@@ -193,7 +193,7 @@ pub struct TextRange {
 pub struct DocumentPositionInput {
     /// Absolute path to the workspace root managed by the server.
     pub workspace_root: PathBuf,
-    /// Absolute path to the target document.
+    /// Path relative to workspace_root, or absolute.
     pub document_path: PathBuf,
     /// Zero-based position within the target document.
     pub position: TextPosition,
@@ -213,7 +213,7 @@ pub struct WorkspaceQueryInput {
 pub struct RenameSymbolInput {
     /// Absolute path to the workspace root managed by the server.
     pub workspace_root: PathBuf,
-    /// Absolute path to the target document.
+    /// Path relative to workspace_root, or absolute.
     pub document_path: PathBuf,
     /// Zero-based position of the symbol being renamed.
     pub position: TextPosition,
@@ -224,7 +224,7 @@ pub struct RenameSymbolInput {
 /// Normalized link to a location in source code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DocumentLocation {
-    /// Absolute path to the target document.
+    /// Workspace-relative when the document shares the root volume.
     pub document_path: PathBuf,
     /// Range inside the target document.
     pub range: TextRange,
@@ -373,14 +373,14 @@ pub struct TextEditSummary {
 pub enum WorkspaceChangeSummary {
     /// File text edits for an existing document.
     TextEdits {
-        /// Absolute path to the edited document.
+        /// Workspace-relative when the document shares the root volume.
         document_path: PathBuf,
         /// Text edits that should be applied to the document.
         edits: Vec<TextEditSummary>,
     },
     /// File creation requested by the tool.
     CreateFile {
-        /// Absolute path to the new file.
+        /// Workspace-relative when the document shares the root volume.
         path: PathBuf,
     },
     /// File rename requested by the tool.
@@ -392,7 +392,7 @@ pub enum WorkspaceChangeSummary {
     },
     /// File deletion requested by the tool.
     DeleteFile {
-        /// Absolute path to the deleted file.
+        /// Workspace-relative when the document shares the root volume.
         path: PathBuf,
     },
 }
@@ -432,7 +432,7 @@ pub struct MutatingToolResult<T> {
 pub struct OpenDocumentInput {
     /// Absolute path to the workspace root managed by the server.
     pub workspace_root: PathBuf,
-    /// Absolute path to the document to open.
+    /// Path relative to workspace_root, or absolute.
     pub document_path: PathBuf,
     /// Language identifier for the document. Defaults to `"rust"` when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -446,7 +446,7 @@ pub struct OpenDocumentInput {
 pub struct ChangeDocumentInput {
     /// Absolute path to the workspace root managed by the server.
     pub workspace_root: PathBuf,
-    /// Absolute path to the open document.
+    /// Path relative to workspace_root, or absolute.
     pub document_path: PathBuf,
     /// Monotonically increasing version for the document update.
     pub version: i32,
@@ -457,7 +457,7 @@ pub struct ChangeDocumentInput {
 /// Summary returned after a document is opened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OpenDocumentSummary {
-    /// Absolute path to the opened document.
+    /// Workspace-relative when the document shares the root volume.
     pub document_path: PathBuf,
     /// Version assigned to the opened document.
     pub version: i32,
@@ -466,7 +466,7 @@ pub struct OpenDocumentSummary {
 /// Summary returned after a document is updated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChangeDocumentSummary {
-    /// Absolute path to the updated document.
+    /// Workspace-relative when the document shares the root volume.
     pub document_path: PathBuf,
     /// New version of the document after the change.
     pub version: i32,
@@ -477,7 +477,7 @@ pub struct ChangeDocumentSummary {
 pub struct ReplaceDocumentInput {
     /// Absolute path to the workspace root managed by the server.
     pub workspace_root: PathBuf,
-    /// Absolute path to the open document.
+    /// Path relative to workspace_root, or absolute.
     pub document_path: PathBuf,
     /// Replacement full text of the document.
     pub text: String,
@@ -486,7 +486,7 @@ pub struct ReplaceDocumentInput {
 /// Summary returned after a document is closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CloseDocumentSummary {
-    /// Absolute path to the closed document.
+    /// Workspace-relative when the document shares the root volume.
     pub document_path: PathBuf,
     /// True when the document was not open at the time of the call.
     pub already_closed: bool,

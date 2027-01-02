@@ -1,7 +1,7 @@
 # Semantic queries and safe previews
 
 Use the [session lifecycle](README.md#in-process-sessions) and
-[absolute paths](README.md#navigation-on-windows). A point is a zero-based
+[workspace-relative document paths](README.md#navigation-on-windows). A point is a zero-based
 UTF-8 byte column and line, expressed as `"line:byte"` or as a
 `{line, character}` object. Ranges have inclusive `start` and exclusive
 `end`. Use points on identifier tokens. The analyzer can clamp out-of-line

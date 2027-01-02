@@ -178,7 +178,7 @@ def measure(binary, baseline):
         assert names == expected and len(listing["tools"]) == len(expected), names ^ expected
         print("tools", len(names), "input bytes", sum(len(encode(t["inputSchema"])) for t in listing["tools"]))
         hits = bench("cold", lambda: c.call("definitions", **cli), 1)
-        assert any("/core/" in x["document_path"].replace("\\", "/").lower() for x in hits["data"]), hits
+        assert any("Core" in Path(x["document_path"]).parts for x in hits["data"]), hits
         bench("hover", lambda: c.call("hover", **provider))
         bench("definitions", lambda: c.call("definitions", **cli))
         refs = bench("references", lambda: c.call("references", **provider))
@@ -205,7 +205,7 @@ def measure(binary, baseline):
             for mode, expected_heads in expected_impls(root).items():
                 res = bench(mode, lambda: c.call("implementations", mode=mode, **provider), 3)
                 print(mode, len(res["data"]), res.get("limitations"))
-                actual = {(Path(r["document_path"]), r["range"]["start"]["line"]) for r in res["data"]}
+                actual = {(root / r["document_path"], r["range"]["start"]["line"]) for r in res["data"]}
                 assert len(res["data"]) == len(actual) and actual == expected_heads, actual ^ expected_heads
             expansion = bench("diesel", lambda: c.call("expand_macro", **macro), 3)
             print("expansion", expansion["page"], expansion["data"]["total_lines"])
@@ -337,7 +337,7 @@ def fixture(binary, root):
         rest = c.call("ssr", offset=first["page"]["next_offset"], **ssr)
         assert first["data"]["preview_id"] == rest["data"]["preview_id"] == preview["preview_id"]
         assert first["data"]["items"] + rest["data"]["items"] == preview["items"]
-        selected_call = next(e for e in preview["items"] if Path(e["document_path"]) == source)
+        selected_call = next(e for e in preview["items"] if e["document_path"] == "src/lib.rs")
         one = c.call("ssr", selections=[selected_call["range"]], **ssr)
         assert one["data"]["items"] == [selected_call], one
         rejected(lambda: c.call("ssr", selections=[{"start":"1:0", "end":"1:0"}], **ssr), "invalid_input")

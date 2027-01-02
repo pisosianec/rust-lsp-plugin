@@ -1050,7 +1050,7 @@ async fn document_validation_precedes_launch_and_recovery() -> Result<(), Box<dy
             "workspace_root": root, "document_path": path, "text": "fn local() {}"
         })
     };
-    for path in [PathBuf::from("relative.rs"), root.join("bad\0name.rs")] {
+    for path in [PathBuf::new(), root.join("bad\0name.rs")] {
         let response = client.call("open_document", edit(&path)).await;
         assert_eq!(response["error"]["data"]["kind"], "invalid_input");
     }
@@ -1255,7 +1255,7 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
         let refs = client.tool("references", query.clone()).await;
         let location = &refs["data"][0];
         assert_eq!(
-            fs::canonicalize(location["document_path"].as_str().unwrap())?,
+            fs::canonicalize(root.join(location["document_path"].as_str().unwrap()))?,
             fs::canonicalize(&source)?
         );
         assert_eq!(location["range"]["start"]["line"], version);

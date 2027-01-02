@@ -7,6 +7,7 @@ mod extensions;
 mod identity;
 mod inspect;
 mod navigation;
+mod paths;
 mod query;
 mod registry;
 mod schema;
@@ -960,7 +961,7 @@ impl RustAnalyzerMcpServer {
 impl ServerHandler for RustAnalyzerMcpServer {
     async fn call_tool(
         &self,
-        request: CallToolRequestParam,
+        mut request: CallToolRequestParam,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let cancellation = context.ct.clone();
@@ -968,7 +969,6 @@ impl ServerHandler for RustAnalyzerMcpServer {
             request.name.as_ref(),
             "open_document" | "change_document" | "replace_document" | "close_document"
         );
-        let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
@@ -980,7 +980,16 @@ impl ServerHandler for RustAnalyzerMcpServer {
                 }
                 Err(ServerError::cancelled("tool call cancelled").into())
             }
-            result = self.tool_router.call(call) => result,
+            result = async {
+                let root = paths::resolve_request(&mut request).await?;
+                let batch = request.name == "batch";
+                let call = ToolCallContext::new(self, request, context);
+                let mut result = self.tool_router.call(call).await;
+                if let Some(root) = root {
+                    paths::relativize_result(&root, batch, &mut result)?;
+                }
+                result
+            } => result,
         }
     }
 
@@ -997,7 +1006,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
             protocol_version: ProtocolVersion::default(),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             instructions: Some(
-                "Call warm_workspace once when starting Rust work on a known root. Continue other work immediately. Navigation shares the same saved analyzer."
+                "Call warm_workspace once per absolute workspace_root and continue work. Use document paths relative to that root, including in batches and edits."
                     .into(),
             ),
             server_info: rmcp::model::Implementation::from_build_env(),

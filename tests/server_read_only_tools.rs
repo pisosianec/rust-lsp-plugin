@@ -104,7 +104,10 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     let definition = definitions_result["structuredContent"]["data"][0]["document_path"]
         .as_str()
         .expect("definition path");
-    assert_eq!(Path::new(definition), file_path);
+    assert_eq!(definition, "src/lib.rs");
+    let text: Value =
+        serde_json::from_str(definitions_result["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(text, definitions_result["structuredContent"]);
 
     let references_result = call_tool(
         &mut stdin,
