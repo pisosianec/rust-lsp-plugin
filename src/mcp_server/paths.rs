@@ -56,6 +56,17 @@ pub(super) fn resolve_request(
         ));
     }
     resolve(&root, args.get_mut("document_path"))?;
+    if request.name == "diagnostics"
+        && let Some(Value::Array(paths)) = args.get_mut("document_paths")
+    {
+        // Bound the list before expanding the root into each entry.
+        if !(1..=diagnostics::MAX_DOCUMENTS).contains(&paths.len()) {
+            return Err(ServerError::invalid_input("expected 1-32 document paths"));
+        }
+        for path in paths {
+            resolve(&root, Some(path))?;
+        }
+    }
     if let Some(Value::Array(items)) = args.get_mut("items") {
         for item in items {
             resolve(&root, item.get_mut("document_path"))?;
@@ -225,6 +236,26 @@ mod tests {
             relative(roots, &nested.join("src/lib.rs")).as_deref(),
             Some("src/lib.rs")
         );
+    }
+
+    #[test]
+    fn diagnostics_resolves_every_input_and_bounds_the_list_before_expanding_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let input = |paths: Value| {
+            serde_json::from_value::<CallToolRequestParam>(json!({
+                "name":"diagnostics","arguments":{"workspace_root":root,"document_paths":paths}
+            }))
+            .unwrap()
+        };
+        let mut valid = input(json!(["src/a.rs", root.join("b.rs")]));
+        resolve_request(&mut valid).unwrap();
+        assert_eq!(
+            valid.arguments.unwrap()["document_paths"],
+            json!([root.join("src/a.rs"), root.join("b.rs")])
+        );
+        for paths in [json!([]), json!([""]), json!(vec!["x.rs"; 33])] {
+            assert!(resolve_request(&mut input(paths)).is_err());
+        }
     }
 
     #[test]

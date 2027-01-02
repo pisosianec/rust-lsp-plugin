@@ -140,6 +140,15 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
         if tool["name"] == "hover" {
             assert!(props["range"].is_object() && props["position"].is_object());
         }
+        if tool["name"] == "diagnostics" {
+            assert!(props["document_path"].is_object() && props["document_paths"].is_object());
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("document_paths")
+            );
+        }
     }
     assert!(
         child.try_wait()?.is_none(),

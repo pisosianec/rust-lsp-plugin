@@ -439,7 +439,8 @@ python CiCd run python "$plugin/tests/real_analyzer.py" $exe
 python CiCd run cargo test --locked --offline --manifest-path "$plugin/Cargo.toml" --target-dir builds/tools --test server_registry real_analyzer_keeps_concurrent_diagnostic_views_private -- --ignored
 ```
 
-The fixture checks symbol reads with comments, attributes and stale pages,
+The fixture checks [compact multi-file diagnostics](ANALYSIS.md#diagnostics-and-refactoring),
+symbol reads with comments, attributes and stale pages,
 five indexed implementations and three local ones, a
 disabled scope, multi-file SSR, UTF-8, lazy resolution, stale buffers and
 disabled diagnostics. The VkZ run reports wire sizes, client encoding costs,

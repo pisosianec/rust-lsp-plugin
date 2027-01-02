@@ -361,6 +361,32 @@ def fixture(binary, root):
         print("navigation, UTF-8, related tests and IR passed")
         clean = c.call("diagnostics", **doc)["data"]
         assert clean["reliable"] and clean["errors"] == 0, clean
+        paths = ["src/lib.rs", "src/extra.rs"]
+        batch = dict(document_paths=paths, severity="error")
+        empty = {"checked": 2, "errors": 0, "reliable": True}
+        assert c.call("diagnostics", **batch) == empty
+        assert c.call("diagnostics", document_paths=paths + [str(other)], severity="error") == empty
+        for invalid in [{}, {"document_paths":[]}, {"document_paths":paths * 17},
+                        dict(batch, **doc), dict(batch, expected_version=0)]:
+            rejected(lambda: c.call("diagnostics", **invalid), "invalid_input")
+        overlay = dict(document_path=paths[1])
+        broken_extra = "fn one() -> i32 { false }\nfn two() -> bool { 42 }\n"
+        c.call("open_document", text=broken_extra, **overlay)
+        mixed = c.call("diagnostics", **batch)
+        assert mixed["checked"] == 2 and mixed["reliable"] and mixed["errors"] == 2, mixed
+        assert [f["document_path"] for f in mixed["files"]] == [paths[1]], mixed
+        problem = mixed["files"][0]
+        assert problem["version"] == 0 and len(problem["items"]) == 2
+        assert all("document_path" not in item and item["severity"] == "error" for item in problem["items"])
+        first = c.call("diagnostics", limit=1, **batch)
+        rest = c.call("diagnostics", offset=first["page"]["next_offset"], **batch)
+        assert first["files"][0]["items"] + rest["files"][0]["items"] == problem["items"]
+        assert first["errors"] == rest["errors"] == 2
+        hidden = c.call("diagnostics", code="nonexistent", **batch)
+        assert hidden == dict(empty, errors=2), hidden
+        c.call("close_document", **overlay)
+        assert c.call("diagnostics", **batch) == empty
+        print("compact multi-file diagnostics, buffers, filters and pagination passed")
         rename = c.call("rename_symbol", new_name="renamed_middle", **middle)
         assert rename["workspace_edit"]["changes"]
         ssr = dict(query="leaf($x) ==>> leaf($x + 1)", **middle)
@@ -421,6 +447,10 @@ def fixture(binary, root):
     with Client(binary, root) as c:
         disabled = c.call("diagnostics", **doc)["data"]
         assert not disabled["reliable"], disabled
+        disabled_batch = c.call("diagnostics", **batch)
+        assert not disabled_batch["reliable"] and disabled_batch["checked"] == 2
+        assert all(f["incomplete_reason"] for f in disabled_batch["files"])
+        assert [f["document_path"] for f in disabled_batch["files"]] == paths
         print("disabled diagnostics correctly reported incomplete")
 
 

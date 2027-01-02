@@ -113,6 +113,51 @@ pub(super) struct Page {
     pub(super) limit: Option<usize>,
 }
 
+/// Count all matching rows but keep at most one page across successive reports.
+pub(super) struct ItemPage<T> {
+    spec: Page,
+    total: usize,
+    remaining: usize,
+    items: Vec<T>,
+}
+
+impl<T: Serialize> ItemPage<T> {
+    pub(super) fn extend(&mut self, values: Vec<T>) -> Result<(), Failure> {
+        let skip = self.spec.offset.saturating_sub(self.total);
+        self.total += values.len();
+        let limit = self.spec.limit.unwrap_or(DEFAULT_ITEMS).min(500);
+        for item in values.into_iter().skip(skip).take(limit - self.items.len()) {
+            if self.remaining == 0 {
+                break;
+            }
+            let bytes = serde_json::to_vec(&item)
+                .map_err(|_| protocol("invalid result item"))?
+                .len();
+            if bytes > self.remaining {
+                if self.items.is_empty() {
+                    return Err(invalid(
+                        "individual result exceeds 128 KiB, narrow the request",
+                    ));
+                }
+                // Do not skip a large row to fit a smaller row from another file.
+                self.remaining = 0;
+                break;
+            }
+            self.remaining -= bytes;
+            self.items.push(item);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<(Vec<T>, Value), Failure> {
+        if self.spec.offset > self.total {
+            return Err(invalid("offset exceeds result size or limit is zero"));
+        }
+        let end = self.spec.offset + self.items.len();
+        Ok((self.items, self.spec.metadata("items", end, self.total)))
+    }
+}
+
 impl Page {
     pub(super) fn locations<T: Serialize>(
         self,
@@ -157,27 +202,21 @@ impl Page {
     }
 
     pub(super) fn items<T: Serialize>(self, values: Vec<T>) -> Result<(Vec<T>, Value), Failure> {
-        let total = values.len();
-        let (start, end) = self.bounds(total, DEFAULT_ITEMS, 500)?;
-        let mut page = Vec::with_capacity(end - start);
-        let mut remaining = ITEM_BUDGET;
-        for item in values.into_iter().skip(start).take(end - start) {
-            let bytes = serde_json::to_vec(&item)
-                .map_err(|_| protocol("invalid result item"))?
-                .len();
-            if bytes > remaining {
-                if page.is_empty() {
-                    return Err(invalid(
-                        "individual result exceeds 128 KiB, narrow the request",
-                    ));
-                }
-                break;
-            }
-            remaining -= bytes;
-            page.push(item);
+        let mut page = self.item_page()?;
+        page.extend(values)?;
+        page.finish()
+    }
+
+    pub(super) fn item_page<T>(self) -> Result<ItemPage<T>, Failure> {
+        if self.limit == Some(0) {
+            return Err(invalid("offset exceeds result size or limit is zero"));
         }
-        let meta = self.metadata("items", start + page.len(), total);
-        Ok((page, meta))
+        Ok(ItemPage {
+            spec: self,
+            total: 0,
+            remaining: ITEM_BUDGET,
+            items: Vec::new(),
+        })
     }
 
     pub(super) fn text(self, text: &str) -> Result<(&str, Value), Failure> {
@@ -214,6 +253,21 @@ impl Page {
     }
 }
 
+pub(super) fn response(result: Value) -> Result<CallToolResult, Failure> {
+    let text = result.to_string();
+    if text.len() > RESPONSE_BUDGET {
+        return Err(invalid(
+            "response exceeds 512 KiB, reduce the page or batch size",
+        ));
+    }
+    Ok(CallToolResult {
+        content: vec![rmcp::model::Content::text(text)],
+        structured_content: Some(result),
+        is_error: Some(false),
+        meta: None,
+    })
+}
+
 impl RustAnalyzerMcpServer {
     pub(super) async fn query(
         &self,
@@ -224,18 +278,7 @@ impl RustAnalyzerMcpServer {
         self.read_workspace(root, operation, move |session| {
             let mut result = f(session)?;
             result["execution"] = json!(ToolExecutionSummary::default());
-            let text = result.to_string();
-            if text.len() > RESPONSE_BUDGET {
-                return Err(invalid(
-                    "response exceeds 512 KiB, reduce the page or batch size",
-                ));
-            }
-            Ok(CallToolResult {
-                content: vec![rmcp::model::Content::text(text)],
-                structured_content: Some(result),
-                is_error: Some(false),
-                meta: None,
-            })
+            response(result)
         })
         .await
     }
@@ -300,6 +343,31 @@ mod tests {
         for (line, col) in [(0, 2), (1, 2), (3, 0)] {
             assert!(byte_offset(s, Position::new(line, col)).is_err());
         }
+    }
+
+    #[test]
+    fn successive_reports_share_one_offset_limit_and_byte_budget() {
+        let mut page = Page {
+            offset: 2,
+            limit: Some(2),
+        }
+        .item_page()
+        .unwrap();
+        page.extend(vec![1]).unwrap();
+        page.extend(vec![2, 3]).unwrap();
+        page.extend(vec![4, 5, 6]).unwrap();
+        let (items, meta) = page.finish().unwrap();
+        assert_eq!(items, [3, 4]);
+        assert_eq!(meta["next_offset"], 4);
+        assert_eq!(meta["total"], 6);
+        let mut page = Page::default().item_page().unwrap();
+        page.extend(vec!["x".repeat(70_000)]).unwrap();
+        page.extend(vec!["y".repeat(70_000)]).unwrap();
+        page.extend(vec!["z".to_owned()]).unwrap();
+        let (items, meta) = page.finish().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(meta["total"], 3);
+        assert_eq!(meta["next_offset"], 1);
     }
 
     #[test]

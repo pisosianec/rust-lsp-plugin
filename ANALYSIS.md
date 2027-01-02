@@ -86,12 +86,36 @@ coverage.
 
 ## Diagnostics and refactoring
 
-* `diagnostics` pulls a full native report for the requested file. Read
-  `data.reliable` and `incomplete_reason` first. Only infer absence of reported
-  errors when the result is reliable and `data.errors` is zero. The count
-  precedes filtering. Filter with `severity` (error, warning, information or
-  hint) and exact string `code`. Set `related: false` to omit related documents
-  and messages. The server can disable individual checks.
+Prefer one `diagnostics` call per workspace with 1–32 `document_paths`.
+Use this form even for one file when only a compact report is needed.
+
+```json
+{"workspace_root":"D:/demo","document_paths":["src/lib.rs","src/net.rs"]}
+```
+
+When both files are reliable and have no matching diagnostics, the complete
+result can be as small as
+
+```json
+{"checked":2,"errors":0,"reliable":true}
+```
+
+`checked` counts distinct requested files, including open buffers. Only files
+with matching `items` or an `incomplete_reason` appear in `files`. Each has
+a `document_path` and open buffers also have a `version`. An unreliable
+result cannot establish a clean check. A missing or stale input fails the
+call. The error identifies the zero-based input index when available.
+Larger results page by diagnostic across files. Follow `page.next_offset`
+while truncated. A complete first page omits `page`.
+
+* Use `document_path` instead of `document_paths` for the original single-file
+  response with `data.source`, `data.version`, `data.reliable` and `data.items`.
+  Only this form accepts `expected_version`.
+* Both forms count native analyzer errors before filtering by `severity`
+  (error, warning, information or hint) and exact string `code`. A filter
+  can hide all items even when `errors` is positive. Set `related: false`
+  to omit related documents and messages. A directly requested report takes
+  precedence over related copies. Cargo and Clippy checks remain separate.
 * Supply `expected_version` to require a particular private buffer version for
   diagnostics, assists or SSR. Saved files have a null version. A mismatched
   snapshot, stale version, cancelled request, health transition, incomplete
@@ -156,7 +180,8 @@ selection guidance.
 > call hierarchy for actual calls and compact references for surrounding code.
 > Check extended implementations before concluding that no local impl exists.
 > Search a macro expansion before paging its full text. Treat related tests
-> as candidates. Inspect reliability, version and all preview pages before
+> as candidates. Group diagnostics by workspace using `document_paths`.
+> Inspect reliability, version and all preview pages before
 > drawing conclusions or changing source. Discard stale previews.
 
 Keep existing setup and document lifecycle guidance in the installed skill.

@@ -2,6 +2,7 @@
 //! inside one registry read so that it observes the same private buffers.
 
 mod actions;
+mod batch;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use snapshot::Snapshot;
 use std::time::SystemTime;
 
 type QueryResult<T = Value> = Result<T, WorkspaceSessionError>;
+pub(super) const MAX_DOCUMENTS: usize = 32;
 const MAX_SSR_QUERY_BYTES: usize = 16 * 1024;
 const MAX_SSR_SELECTIONS: usize = 256;
 
@@ -31,15 +33,27 @@ struct Target {
 
 #[derive(Deserialize, JsonSchema)]
 struct DiagnosticsInput {
+    /// Absolute Cargo workspace root.
+    workspace_root: PathBuf,
+    /// One file with source and version metadata. Omit when using document_paths.
+    document_path: Option<PathBuf>,
+    /// Prefer one list of 1-32 workspace-relative paths for a compact report.
+    document_paths: Option<Vec<PathBuf>>,
+    /// Require an open-buffer version with document_path only.
+    expected_version: Option<i32>,
     #[serde(flatten)]
-    target: Target,
+    filter: Filter,
+    #[serde(flatten)]
+    page: Page,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Filter {
     severity: Option<Severity>,
     /// Exact code (including numeric codes as strings).
     code: Option<String>,
     /// Include related documents and messages (default true).
     related: Option<bool>,
-    #[serde(flatten)]
-    page: Page,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -79,7 +93,7 @@ struct SsrInput {
 #[tool_router(router = diagnostics_router, vis = "pub(super)")]
 impl RustAnalyzerMcpServer {
     #[tool(
-        description = "Pull rust-analyzer diagnostics for a saved or open document. Check reliable and page before inferring absence of problems. Excludes Cargo and Clippy.",
+        description = "Check changed Rust files together with document_paths (1-32 per workspace). Returns checked, unfiltered errors, reliable and only files with findings or incomplete analysis. Use document_path instead for one versioned report. Excludes Cargo and Clippy.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -92,37 +106,52 @@ impl RustAnalyzerMcpServer {
         params: Parameters<DiagnosticsInput>,
     ) -> Result<CallToolResult, ErrorData> {
         let DiagnosticsInput {
-            target,
-            severity,
-            code,
-            related,
+            workspace_root,
+            document_path,
+            document_paths,
+            expected_version,
+            filter,
             page,
         } = params.0;
-        let path = checked_document_path(target.document_path)?;
-        if code.as_deref().is_some_and(|code| code.trim().is_empty()) {
+        if filter
+            .code
+            .as_deref()
+            .is_some_and(|code| code.trim().is_empty())
+        {
             return Err(ServerError::invalid_input("diagnostic code cannot be empty").into());
         }
-        self.query(target.workspace_root, "diagnostics", move |s| {
+        let path = match (document_path, document_paths) {
+            (Some(path), None) => checked_document_path(path)?,
+            (None, Some(paths)) => {
+                if expected_version.is_some() {
+                    return Err(ServerError::invalid_input(
+                        "expected_version requires document_path",
+                    )
+                    .into());
+                }
+                let paths = paths
+                    .into_iter()
+                    .map(checked_document_path)
+                    .collect::<Result<Vec<_>, _>>()?;
+                return self
+                    .read_workspace(workspace_root, "diagnostics", move |s| {
+                        response(batch::check(s, paths, filter, page)?)
+                    })
+                    .await;
+            }
+            _ => {
+                return Err(ServerError::invalid_input(
+                    "provide either document_path or document_paths",
+                )
+                .into());
+            }
+        };
+        self.query(workspace_root, "diagnostics", move |s| {
             require(s, "diagnosticProvider")?;
-            let doc = Snapshot::capture(s, &path, target.expected_version)?;
-            let revision = s.analysis_revision();
-            // rust-analyzer's resultId is constant, even for excluded files.
-            // Request a full report and never reuse it across calls.
-            let report = s.typed_request::<DocumentDiagnosticReport, _>(
-                "textDocument/diagnostic",
-                json!({"textDocument":doc.id}),
-            )?;
-            let diagnostics = collect(
-                report,
-                &path,
-                severity,
-                code.as_deref(),
-                related.unwrap_or(true),
-            )?;
-            extension(s, "analyzerStatus")?;
-            let status = s.analyzer_status(Some(&path))?;
+            let doc = Snapshot::capture(s, &path, expected_version)?;
+            let (report, reason) = pull(s, &doc)?;
+            let diagnostics = filter.collect(report, &path)?;
             doc.check_unchanged()?;
-            let reason = incomplete_reason(&status, revision, s.analysis_revision());
             let (items, page) = page.items(diagnostics.items)?;
             Ok(json!({"data":{
                 "version":doc.version, "source":doc.source(), "errors":diagnostics.errors,
@@ -283,6 +312,34 @@ impl Severity {
 struct Diagnostics {
     errors: usize,
     items: Vec<Value>,
+}
+
+fn pull(
+    s: &WorkspaceSession,
+    doc: &Snapshot<'_>,
+) -> QueryResult<(DocumentDiagnosticReport, Option<&'static str>)> {
+    extension(s, "analyzerStatus")?;
+    let revision = s.analysis_revision();
+    // rust-analyzer's resultId is constant, even for excluded files.
+    // Request a full report and never reuse it across calls.
+    let report = s.typed_request("textDocument/diagnostic", json!({"textDocument":doc.id}))?;
+    let status = s.analyzer_status(Some(&doc.path))?;
+    Ok((
+        report,
+        incomplete_reason(&status, revision, s.analysis_revision()),
+    ))
+}
+
+impl Filter {
+    fn collect(&self, report: DocumentDiagnosticReport, path: &Path) -> QueryResult<Diagnostics> {
+        collect(
+            report,
+            path,
+            self.severity,
+            self.code.as_deref(),
+            self.related.unwrap_or(true),
+        )
+    }
 }
 
 fn collect(
