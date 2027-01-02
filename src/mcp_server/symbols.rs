@@ -135,7 +135,7 @@ fn window<T>(rows: &mut [T], filtered: bool, page: Page) -> ResultOf<&mut [T]> {
     Ok(&mut rows[range])
 }
 
-fn rank(symbols: &mut [SymbolSummary], query: &str) {
+fn rank(symbols: &mut Vec<SymbolSummary>, query: &str) {
     // Keep literal hits ahead of fuzzy ones. Break ties by location so a
     // subsequent page cannot repeat or skip a hit when the index reorders.
     let needle = query.to_lowercase();
@@ -151,6 +151,9 @@ fn rank(symbols: &mut [SymbolSummary], query: &str) {
             end,
         )
     });
+    // An exported macro can be indexed in its defining module and at the
+    // crate root. Count identical hits once, before taking a page.
+    symbols.dedup();
 }
 
 #[derive(Default)]
@@ -438,6 +441,7 @@ mod tests {
             function("string_enum", 7),
             function("enum", 3),
             function("string_enum", 4),
+            function("string_enum", 7),
         ];
         rank(&mut rows, "enum");
         assert_eq!(

@@ -337,7 +337,10 @@ def macro_workspace(binary, root):
         "".join(f"fn enum_option_{i}() {{}}\n" for i in range(160))
         + "pub fn use_shared() { fixture_shared::string_enum!(); }\n", encoding="utf-8",
     )
-    (shared / "src/lib.rs").write_text(
+    # A macro exported from a named submodule can be indexed twice at one
+    # source location. Its same-name module is still a separate symbol.
+    (shared / "src/lib.rs").write_text("#[macro_use]\nmod string_enum;\n", encoding="utf-8")
+    (shared / "src/string_enum.rs").write_text(
         "/// Café names.\n#[macro_export]\nmacro_rules /* a */ ! string_enum { () => {} }\n",
         encoding="utf-8", newline="\r\n",
     )
@@ -348,8 +351,12 @@ def macro_workspace(binary, root):
     )
     with Client(binary, app) as c:
         c.call("warm_workspace")
-        hit, = c.call("workspace_symbols", kind="macro", query="enum")["data"]
-        assert hit["loc"].startswith("../shared/src/lib.rs>") and hit["doc"] == "Café names.", hit
+        matches = c.call("workspace_symbols", kind="macro", query="enum", limit=1, detail="full")
+        assert matches["page"]["total"] == 1, matches
+        hit, = c.call("workspace_symbols", query="string_enum!")["data"]
+        assert hit["loc"].startswith("../shared/src/string_enum.rs>") and hit["doc"] == "Café names.", hit
+        names = c.call("workspace_symbols", query="string_enum")["data"]
+        assert sorted(s["kind"] for s in names if s["name"] == "string_enum") == ["macro", "mod"], names
         assert "string_enum" in c.call("read_symbol", loc=hit["loc"])["data"]["text"]
         found = c.call("workspace_symbols", kind="macro")
         assert not found.get("incomplete") and any(v["name"] == "string_enum" for v in found["data"]), found
