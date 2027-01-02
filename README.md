@@ -424,7 +424,8 @@ Pass a location from `definitions` directly to `references` as
 The [compact MCP format](ANALYSIS.md#compact-responses) groups references
 by file and direct calls by root. Set `"detail":"full"` on the request for
 the previous response format. Separate path and position inputs still work.
-Macro expansions can yield multiple targets.
+Use [macro search](ANALYSIS.md#macro-search) to find declarations by name or
+list indexed macros with `kind: "macro"`. Macro expansions can yield multiple targets.
 Use `hover` on the identifier and check a call outside the enclosing macro
 before choosing a declaration.
 
@@ -485,7 +486,8 @@ python CiCd run python "$plugin/tests/real_analyzer.py" $exe
 python CiCd run cargo test --locked --offline --manifest-path "$plugin/Cargo.toml" --target-dir builds/tools --test server_registry real_analyzer_keeps_concurrent_diagnostic_views_private -- --ignored
 ```
 
-The fixture checks [compact multi-file diagnostics](ANALYSIS.md#diagnostics-and-refactoring),
+The fixture checks [macro discovery](ANALYSIS.md#macro-search) across local crates,
+[compact multi-file diagnostics](ANALYSIS.md#diagnostics-and-refactoring),
 symbol reads with comments, attributes and stale pages,
 five indexed implementations and three local ones, a
 disabled scope, multi-file SSR, UTF-8, lazy resolution, stale buffers and

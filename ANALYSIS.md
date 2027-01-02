@@ -62,6 +62,7 @@ For example, a definition result can feed a references request.
 | What is this expression? | Give `hover` either `position` or a nonempty `range`. |
 | What do several points resolve to? | `batch` accepts 1–32 mixed queries under one workspace root. Each has a method, document path, position or hover range, and optional page. Results follow input order. Any failure fails the batch. |
 | What does a file contain? | `document_symbols` gives name, kind, `at` and nested depth. Parents already visible in the outline are omitted. Use `detail: "full"` for name and declaration ranges, parent and analyzer detail. |
+| Which macros can I reuse? | Use [macro search](#macro-search) with `kind: "macro"` on `workspace_symbols` or `document_symbols`. |
 | What does one declaration do? | Use [`read_symbol`](#reading-a-declaration) for the source including attached comments and attributes. |
 | Who calls this and what does it call? | `call_hierarchy` groups by `root`. Use `in` (incoming), `out` (outgoing) or the default `both`. Long names still work. Each peer's `sites` are ranges in the caller. Up to eight prepared roots, indicated by `roots_truncated`. Long site lists continue in groups of 64. |
 | Where is it referenced? | `references` maps file paths to ranges including the declaration. Set `compact: true` for `at`, enclosing symbols and source lines. This option requires extra requests per file and limits pages to 100 hits and 16 files. Each snippet flags truncation. |
@@ -72,7 +73,24 @@ For example, a definition result can feed a references request.
 | How did the analyzer lower this code? | `view_hir` and `view_mir` return text. Point inside a function body. A non-lowerable position can return an explanatory string. |
 | What is the analyzer doing? | `analyzer_status` keeps the status string and summarizes settings by default. `full: true` returns the detailed report, which can include environment and build paths. Keep it private. |
 
-Example batch arguments
+### Macro search
+
+`workspace_symbols` searches all symbol kinds. Exact names and literal fragments
+rank ahead of fuzzy matches. Use `{"query":"enum","kind":"macro"}` to find
+`string_enum!` without matching types. Omit the query to list indexed macros,
+or use `{"query":"string_enum!"}` as a shortcut. The filter runs before paging.
+Pass the returned `loc` to `read_symbol` for the declaration and its documentation.
+When selecting by name in a file, `symbol: "string_enum!"` excludes same-name modules and functions.
+The optional `doc` field previews up to 160 characters of the first doc line.
+
+Rust-analyzer reports macros as functions. The plugin checks the declaration
+header in the saved or private document and labels `macro_rules!`, `macro` and
+procedural macro definitions as `macro`. A re-export or generated item may
+lack a source declaration. Check `incomplete` before inferring absence.
+Narrow the query if the analyzer reaches 32,768 candidates or inspection
+exceeds 4,096 files or 64 MiB of source. A stale snapshot can return `not_ready`.
+
+### Batch example
 
 ```json
 {
