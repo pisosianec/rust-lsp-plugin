@@ -969,6 +969,9 @@ impl ServerHandler for RustAnalyzerMcpServer {
             request.name.as_ref(),
             "open_document" | "change_document" | "replace_document" | "close_document"
         );
+        let requested_root = paths::resolve_request(&mut request)?;
+        let batch = request.name == "batch";
+        let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
@@ -980,16 +983,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
                 }
                 Err(ServerError::cancelled("tool call cancelled").into())
             }
-            result = async {
-                let root = paths::resolve_request(&mut request).await?;
-                let batch = request.name == "batch";
-                let call = ToolCallContext::new(self, request, context);
-                let mut result = self.tool_router.call(call).await;
-                if let Some(root) = root {
-                    paths::relativize_result(&root, batch, &mut result)?;
-                }
-                result
-            } => result,
+            result = paths::respond(requested_root, batch, self.tool_router.call(call)) => result,
         }
     }
 

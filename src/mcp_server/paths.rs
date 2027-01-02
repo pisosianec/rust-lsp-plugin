@@ -3,9 +3,44 @@
 
 use super::*;
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::path::Component;
 
-pub(super) async fn resolve_request(
+tokio::task_local! {
+    // Concurrent calls through one connection may target different workspaces.
+    // Record the registry's canonical root inside this call's admission budget.
+    static RESPONSE_ROOT: OnceCell<PathBuf>;
+}
+
+pub(super) fn record_root(root: &Path) {
+    let _ = RESPONSE_ROOT.try_with(|slot| {
+        slot.get_or_init(|| root.to_owned());
+    });
+}
+
+pub(super) async fn respond(
+    requested: Option<PathBuf>,
+    batch: bool,
+    call: impl Future<Output = Result<CallToolResult, ErrorData>>,
+) -> Result<CallToolResult, ErrorData> {
+    RESPONSE_ROOT
+        .scope(OnceCell::new(), async {
+            let mut result = call.await;
+            RESPONSE_ROOT.with(|slot| {
+                if let (Some(canonical), Some(requested)) = (slot.get(), requested.as_deref()) {
+                    let roots = Roots {
+                        canonical,
+                        requested,
+                    };
+                    relativize_result(roots, batch, &mut result)?;
+                }
+                result
+            })
+        })
+        .await
+}
+
+pub(super) fn resolve_request(
     request: &mut CallToolRequestParam,
 ) -> Result<Option<PathBuf>, ServerError> {
     let Some(args) = &mut request.arguments else {
@@ -14,21 +49,19 @@ pub(super) async fn resolve_request(
     let Some(root) = args.get("workspace_root").and_then(Value::as_str) else {
         return Ok(None);
     };
-    // Resolve symlinks off the async worker and route the same canonical
-    // directory even if the original link changes during the call.
-    let supplied = PathBuf::from(root);
-    let root = tokio::task::spawn_blocking(move || normalize_workspace_root(&supplied))
-        .await
-        .map_err(|_| ServerError::internal("workspace path lookup interrupted"))??;
-    let root = identity::root_key(&root);
-    args.insert("workspace_root".into(), serde_json::json!(root));
+    let root = PathBuf::from(root);
+    if !root.is_absolute() {
+        return Err(ServerError::invalid_input(
+            "workspace root must be an absolute path",
+        ));
+    }
     resolve(&root, args.get_mut("document_path"))?;
     if let Some(Value::Array(items)) = args.get_mut("items") {
         for item in items {
             resolve(&root, item.get_mut("document_path"))?;
         }
     }
-    Ok(Some(root))
+    Ok(Some(identity::root_key(&root)))
 }
 
 fn resolve(root: &Path, field: Option<&mut Value>) -> Result<(), ServerError> {
@@ -51,8 +84,26 @@ fn resolve(root: &Path, field: Option<&mut Value>) -> Result<(), ServerError> {
     Ok(())
 }
 
-fn relative(root: &Path, path: &Path) -> Option<String> {
+#[derive(Clone, Copy)]
+struct Roots<'a> {
+    canonical: &'a Path,
+    requested: &'a Path,
+}
+
+fn relative(roots: Roots<'_>, path: &Path) -> Option<String> {
     let path = identity::root_key(path);
+    // An echoed input may use the junction spelling. A parent of the real
+    // workspace need not be a parent of the junction, even on the same drive.
+    let root = if roots.requested == roots.canonical {
+        roots.canonical
+    } else {
+        // A junction can be inside its own target. Strip the longest match
+        // so echoing the path never adds another copy of the link name.
+        [roots.requested, roots.canonical]
+            .into_iter()
+            .filter(|base| path.starts_with(base))
+            .max_by_key(|base| base.as_os_str().len())?
+    };
     let mut base = root.components();
     let mut target = path.components();
     if !path.is_absolute() || base.next() != target.next() {
@@ -74,7 +125,7 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     })
 }
 
-fn project(root: &Path, value: &mut Value) -> bool {
+fn project(root: Roots<'_>, value: &mut Value) -> bool {
     let mut changed = false;
     match value {
         Value::Object(fields) => {
@@ -102,8 +153,8 @@ fn project(root: &Path, value: &mut Value) -> bool {
     changed
 }
 
-pub(super) fn relativize_result(
-    root: &Path,
+fn relativize_result(
+    root: Roots<'_>,
     batch: bool,
     result: &mut Result<CallToolResult, ErrorData>,
 ) -> Result<(), ServerError> {
@@ -142,8 +193,42 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[tokio::test]
-    async fn paths_round_trip_through_nested_results_and_batch_inputs() {
+    fn direct(root: &Path) -> Roots<'_> {
+        Roots {
+            canonical: root,
+            requested: root,
+        }
+    }
+
+    #[test]
+    fn aliased_roots_keep_local_paths_short_without_rebasing_external_files() {
+        let base = identity::root_key(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let canonical = base.join("real");
+        let requested = base.join("alias");
+        let roots = Roots {
+            canonical: &canonical,
+            requested: &requested,
+        };
+        for root in [&canonical, &requested] {
+            assert_eq!(
+                relative(roots, &root.join("src/lib.rs")).as_deref(),
+                Some("src/lib.rs")
+            );
+        }
+        assert_eq!(relative(roots, &base.join("other/lib.rs")), None);
+        let nested = canonical.join("link");
+        let roots = Roots {
+            canonical: &canonical,
+            requested: &nested,
+        };
+        assert_eq!(
+            relative(roots, &nested.join("src/lib.rs")).as_deref(),
+            Some("src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn paths_round_trip_through_nested_results_and_batch_inputs() {
         let base = identity::root_key(Path::new(env!("CARGO_MANIFEST_DIR")));
         let root = base.join("src");
         let mut result = json!({
@@ -151,7 +236,7 @@ mod tests {
             "changes":[{"old_path":base.join("tests/a.rs"),"new_path":root.join("b.rs")}],
             "text":root
         });
-        assert!(project(&root, &mut result));
+        assert!(project(direct(&root), &mut result));
         assert_eq!(result["data"][0]["document_path"], "a b/тест.rs");
         assert_eq!(result["changes"][0]["old_path"], "../tests/a.rs");
         assert_eq!(result["changes"][0]["new_path"], "b.rs");
@@ -160,7 +245,7 @@ mod tests {
             "name":"batch","arguments":{"workspace_root":root,"items":result["data"]}
         }))
         .unwrap();
-        let root = resolve_request(&mut request).await.unwrap().unwrap();
+        resolve_request(&mut request).unwrap();
         assert_eq!(
             request.arguments.unwrap()["items"][0]["document_path"],
             json!(root.join("a b/тест.rs"))
@@ -172,11 +257,11 @@ mod tests {
     fn windows_volumes_and_share_boundaries_are_preserved() {
         let root = Path::new(r"\\?\C:\repo");
         assert_eq!(
-            relative(root, Path::new("c:/repo/src/lib.rs")).as_deref(),
+            relative(direct(root), Path::new("c:/repo/src/lib.rs")).as_deref(),
             Some("src/lib.rs")
         );
-        assert_eq!(relative(root, Path::new("d:/other.rs")), None);
-        let share = Path::new(r"\\?\UNC\server\share\repo");
+        assert_eq!(relative(direct(root), Path::new("d:/other.rs")), None);
+        let share = direct(Path::new(r"\\?\UNC\server\share\repo"));
         assert_eq!(
             relative(share, Path::new("//SERVER/Share/repo/file")).as_deref(),
             Some("file")

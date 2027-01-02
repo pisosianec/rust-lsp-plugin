@@ -606,9 +606,11 @@ impl ServerState {
     ) -> Result<Reservation, ServerError> {
         let state = self.clone();
         let arrived = Instant::now();
-        task::spawn_blocking(move || state.reserve(&root, config, arrived))
+        let reservation = task::spawn_blocking(move || state.reserve(&root, config, arrived))
             .await
-            .map_err(|_| ServerError::internal("workspace reservation failed"))?
+            .map_err(|_| ServerError::internal("workspace reservation failed"))??;
+        super::paths::record_root(&reservation.root);
+        Ok(reservation)
     }
 
     pub(super) fn metrics(&self) -> Result<AnalyzerMetrics, ServerError> {

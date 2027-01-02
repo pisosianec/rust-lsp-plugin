@@ -377,8 +377,10 @@ No completion is published from a failed or superseded reload.
 Use an absolute `workspace_root`. Pass `document_path` relative to that
 root, including in batches and buffer operations. Absolute inputs still
 work. MCP returns slash-separated paths relative to the request root,
-including `../Core` from WindowsRS. Other drives and UNC shares keep
-absolute paths. Resolve results against the same root, never the daemon's
+including `../Core` from WindowsRS. Paths on another drive or UNC share
+stay absolute. With a linked workspace root, external paths also stay
+absolute because the link can have a different parent. Resolve results
+against the same root, never the daemon's
 working directory or the caller's Git checkout. A path resolution error affects
 only that call and does not retire a shared analyzer. Edits check the exact
 buffer before attempting recovery, even when other documents are open.
