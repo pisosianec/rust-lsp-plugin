@@ -42,6 +42,10 @@ impl ServerState {
     /// Run one monitor per registry. Standalone sessions have no ordinary idle
     /// limit. A signal that predates startup must not affect new sessions.
     pub fn monitor_idle(self: Arc<Self>, limit: Option<Duration>, stop: CancellationToken) {
+        #[cfg(windows)]
+        if let Err(error) = self.watch_memory(stop.clone()) {
+            eprintln!("Cannot monitor low memory: {error}");
+        }
         let path = marker();
         let mut previous = stamp(path.as_deref());
         let period = limit.map(|idle| idle.min(Duration::from_secs(30)));
@@ -64,10 +68,13 @@ impl ServerState {
                         .and_then(|time| now.checked_sub(time.elapsed().unwrap_or_default()));
                     // Include the first sweep after the last possible deadline,
                     // even when the machine slept through the entire interval.
-                    let recent = state
-                        .registry()
-                        .pressure_at
-                        .is_some_and(|at| swept.saturating_duration_since(at) < PRESSURE_IDLE);
+                    let recent = {
+                        let registry = state.registry();
+                        registry.pressure_pending
+                            || registry.pressure_at.is_some_and(|at| {
+                                swept.saturating_duration_since(at) < PRESSURE_IDLE
+                            })
+                    };
                     if pressure.is_some() || recent || period.is_some_and(|p| swept.elapsed() >= p)
                     {
                         state.sweep(limit.unwrap_or(Duration::MAX), pressure);

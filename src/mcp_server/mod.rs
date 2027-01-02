@@ -169,7 +169,7 @@ impl WorkspaceSessionConfig {
 
         if shutdown
             .as_ref()
-            .is_some_and(|host| host.token().is_cancelled())
+            .is_some_and(|host| host.token().is_cancelled() || host.low_memory.is_cancelled())
         {
             return Err(crate::lsp_client::SessionError::Disconnected.into());
         }
@@ -230,7 +230,7 @@ impl RustAnalyzerMcpServer {
     /// Bind the entire registry to a trusted host's one-way shutdown signal.
     /// The process supervisor owns the hard deadline for blocking I/O.
     pub fn with_shutdown(shutdown: CancellationToken) -> Self {
-        Self::for_host(HostShutdown::Daemon(shutdown))
+        Self::for_host(HostShutdown::daemon(shutdown))
     }
 
     fn for_host(shutdown: HostShutdown) -> Self {
@@ -291,7 +291,7 @@ impl RustAnalyzerMcpServer {
     /// Serve a single-client host and stop background launches when stdio closes.
     pub async fn serve_standalone(config: WorkspaceSessionConfig) -> ServerResult<()> {
         let stop = CancellationToken::new();
-        let server = Self::for_host(HostShutdown::Standalone(stop.clone()));
+        let server = Self::for_host(HostShutdown::standalone(stop.clone()));
         server.state().monitor_idle(None, stop.clone());
         let _shutdown = stop.drop_guard();
         server.state.set_workspace_session_config(config);
@@ -729,9 +729,16 @@ impl RustAnalyzerMcpServer {
         paths::begin(None, params.0.detail);
         let state = self.state();
         let at = std::time::Instant::now();
-        let data = tokio::task::spawn_blocking(move || state.sweep(Duration::MAX, Some(at)))
-            .await
-            .map_err(|_| ServerError::internal("pressure worker failed"))?;
+        let data = tokio::task::spawn_blocking(move || {
+            // Only actual hosts participate in user-wide signaling. Embedded
+            // registries (including test instances) stay local to their owner.
+            if state.shutdown().is_some() {
+                let _ = signal_pressure();
+            }
+            state.sweep(Duration::MAX, Some(at))
+        })
+        .await
+        .map_err(|_| ServerError::internal("pressure worker failed"))?;
         completed(Data { data })
     }
 
@@ -912,6 +919,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
         request: CallToolRequestParam,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let memory = self.state.memory_token();
         let cancellation = context.ct.clone();
         let id = ToolId::parse(&request.name)
             .ok_or_else(|| ErrorData::invalid_params("tool not found", None))?;
@@ -919,8 +927,9 @@ impl ServerHandler for RustAnalyzerMcpServer {
             input::validate_fields(&self.tool_router.map[id.name()].attr, args)?;
         }
         let call = ToolCallContext::new(self, request, context);
-        tokio::select! {
+        let result = tokio::select! {
             biased;
+            _ = memory.cancelled() => return Err(registry::low_memory().into()),
             _ = cancellation.cancelled() => {
                 if id.edits_document() {
                     // The blocking callback may already have committed the edit.
@@ -938,7 +947,13 @@ impl ServerHandler for RustAnalyzerMcpServer {
                     error
                 }
             }),
+        };
+        // A transport failure can complete the request in the same poll as
+        // cancellation. Always report the reason for killing the analyzer.
+        if memory.is_cancelled() {
+            return Err(registry::low_memory().into());
         }
+        result
     }
 
     async fn list_tools(

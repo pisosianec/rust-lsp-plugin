@@ -34,6 +34,76 @@ fn pressure_cli_signals_without_resolving_an_analyzer() -> Result<(), Box<dyn Er
 }
 
 #[test]
+#[ignore = "checks the real one-minute idle deadline across processes"]
+fn pressure_cli_reaches_standalone_and_only_shortens_existing_idle_intervals()
+-> Result<(), Box<dyn Error>> {
+    let root = std::env::temp_dir().join(format!("rust-lsp-pressure-host-{}", std::process::id()));
+    let other = root.join("other");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&other)?;
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rust-lsp-plugin"));
+        command
+            .env("LOCALAPPDATA", &root)
+            .env("XDG_RUNTIME_DIR", &root);
+        command
+    };
+    let mut child = command()
+        .arg("--standalone")
+        .env(
+            "__RUST_LSP_PLUGIN_TEST_BIN",
+            env!("CARGO_BIN_EXE_mock_rust_analyzer"),
+        )
+        .env("MOCK_REGISTRY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    write_message(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"pressure","version":"1"}
+        }}),
+    )?;
+    assert!(read_message(&mut stdout)?.unwrap()["result"].is_object());
+    write_message(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )?;
+    let mut id = 0;
+    let mut call = |name: &str, arguments: Value| -> io::Result<Value> {
+        id += 1;
+        write_message(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}}),
+        )?;
+        let mut reply = read_message(&mut stdout)?.unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply["result"].is_object(), "{reply}");
+        Ok(reply["result"]["structuredContent"]["data"].take())
+    };
+    let args = json!({"workspace_root":other});
+    call("analyzer_status", json!({"workspace_root":root}))?;
+    call("analyzer_status", args.clone())?;
+    assert!(command().arg("pressure").status()?.success());
+    thread::sleep(Duration::from_secs(5));
+    assert!(command().arg("pressure").status()?.success());
+    call("analyzer_status", args)?;
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(call("analyzer_metrics", json!({}))?["idle_evictions"], 0);
+    thread::sleep(Duration::from_secs(56));
+    assert_eq!(call("analyzer_metrics", json!({}))?["idle_evictions"], 1);
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(call("pressure", json!({}))?, 1);
+    drop(stdin);
+    wait_for_exit(&mut child, Duration::from_secs(5))?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(), Box<dyn Error>> {
     let mut child = spawn_server()?;
     let mut stdin = child.stdin.take().expect("server stdin");

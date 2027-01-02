@@ -45,23 +45,73 @@ fn cancelled_request() -> SessionError {
 // Both MCP modes cancel active waits on host exit. Only the Windows daemon
 // requires nested jobs. Standalone must also work when nesting is unavailable.
 #[derive(Clone)]
-pub(crate) enum HostShutdown {
-    Daemon(CancellationToken),
-    Standalone(CancellationToken),
+pub(crate) struct HostShutdown {
+    stop: CancellationToken,
+    #[cfg(windows)]
+    require_job: bool,
+    // Keep access to children independent of the workspace locks. A launch
+    // may be stuck in initialize or a reader may be blocked writing to stdin.
+    pub(crate) low_memory: CancellationToken,
+    processes: Arc<Mutex<Vec<std::sync::Weak<AnalyzerProcess>>>>,
 }
 
 impl HostShutdown {
-    pub(crate) fn token(&self) -> &CancellationToken {
-        match self {
-            Self::Daemon(token) | Self::Standalone(token) => token,
+    pub(crate) fn standalone(stop: CancellationToken) -> Self {
+        Self {
+            stop,
+            #[cfg(windows)]
+            require_job: false,
+            low_memory: CancellationToken::new(),
+            processes: Arc::default(),
         }
     }
 
+    pub(crate) fn daemon(stop: CancellationToken) -> Self {
+        Self {
+            #[cfg(windows)]
+            require_job: true,
+            ..Self::standalone(stop)
+        }
+    }
+
+    pub(crate) fn token(&self) -> &CancellationToken {
+        &self.stop
+    }
+
+    fn register(&self, process: &Arc<AnalyzerProcess>) -> Result<(), SessionError> {
+        let mut processes = self.processes.lock().expect("processes poisoned");
+        if self.low_memory.is_cancelled() || self.stop.is_cancelled() {
+            drop(processes);
+            process.kill();
+            let _ = process.child.lock().expect("child poisoned").wait();
+            return Err(SessionError::Disconnected);
+        }
+        processes.retain(|weak| weak.strong_count() != 0);
+        processes.push(Arc::downgrade(process));
+        Ok(())
+    }
+
     #[cfg(windows)]
-    fn job_token(&self) -> Option<&CancellationToken> {
-        match self {
-            Self::Daemon(token) => Some(token),
-            Self::Standalone(_) => None,
+    pub(crate) fn kill_analyzers(&self) {
+        let processes = std::mem::take(&mut *self.processes.lock().expect("processes poisoned"));
+        for process in processes.into_iter().filter_map(|weak| weak.upgrade()) {
+            process.kill();
+        }
+    }
+}
+
+struct AnalyzerProcess {
+    child: Mutex<Child>,
+    #[cfg(windows)]
+    job: Mutex<Option<OwnedHandle>>,
+}
+
+impl AnalyzerProcess {
+    fn kill(&self) {
+        #[cfg(windows)]
+        drop(self.job.lock().expect("job poisoned").take());
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
         }
     }
 }
@@ -70,10 +120,10 @@ impl HostShutdown {
 #[test]
 fn standalone_cancellation_does_not_require_a_nested_job() {
     let stop = CancellationToken::new();
-    let standalone = HostShutdown::Standalone(stop.clone());
-    let daemon = HostShutdown::Daemon(stop.clone());
-    assert!(standalone.job_token().is_none());
-    assert!(daemon.job_token().is_some());
+    let standalone = HostShutdown::standalone(stop.clone());
+    let daemon = HostShutdown::daemon(stop.clone());
+    assert!(!standalone.require_job);
+    assert!(daemon.require_job);
     stop.cancel();
     assert!(standalone.token().is_cancelled() && daemon.token().is_cancelled());
 }
@@ -242,8 +292,7 @@ impl SessionBuilder {
         }
 
         #[cfg(windows)]
-        let (mut child, job) =
-            spawn_windows(command, host.as_ref().and_then(HostShutdown::job_token))?;
+        let (mut child, job) = spawn_windows(command, host.as_ref())?;
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(SessionError::Spawn)?;
         let stdin = child
@@ -268,6 +317,14 @@ impl SessionBuilder {
             let handle = spawn_stderr_thread(stderr, tx.clone());
             (Events::All(tx), rx, Some(handle))
         };
+        let process = Arc::new(AnalyzerProcess {
+            child: Mutex::new(child),
+            #[cfg(windows)]
+            job: Mutex::new(job),
+        });
+        if let Some(host) = &host {
+            host.register(&process)?;
+        }
         let terminated = Arc::new(AtomicBool::new(false));
         let analysis = Arc::new(AnalysisStatus::default());
         let reader_handle = spawn_stdout_thread(
@@ -280,9 +337,7 @@ impl SessionBuilder {
 
         Ok(Session {
             writer: Mutex::new(BufWriter::new(stdin)),
-            child: Mutex::new(child),
-            #[cfg(windows)]
-            job: Mutex::new(job),
+            process,
             pending,
             next_id: AtomicU64::new(1),
             event_rx: Mutex::new(Some(event_rx)),
@@ -293,7 +348,7 @@ impl SessionBuilder {
             request_timeout: self.request_timeout,
             shutdown_timeout: self.shutdown_timeout,
             shutdown_sent: AtomicBool::new(false),
-            host_shutdown: host.map(|h| h.token().clone()),
+            host_shutdown: host,
         })
     }
 }
@@ -301,7 +356,7 @@ impl SessionBuilder {
 #[cfg(windows)]
 fn spawn_windows(
     mut command: Command,
-    stop: Option<&CancellationToken>,
+    host: Option<&HostShutdown>,
 ) -> Result<(Child, Option<OwnedHandle>), SessionError> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::{ChildExt, CommandExt};
@@ -310,7 +365,7 @@ fn spawn_windows(
 
     // Neither the desktop host nor the standalone frontend has a console
     // for a console-mode analyzer or rustup proxy to inherit.
-    let Some(stop) = stop else {
+    let Some(host) = host else {
         let child = command
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -318,30 +373,42 @@ fn spawn_windows(
         return Ok((child, None));
     };
 
-    // Even a rustup proxy must enter the nested job before it can spawn.
-    let job = codex_desktop_host::kill_on_close().map_err(SessionError::Spawn)?;
+    // Contain rustup proxies and their descendants before they can spawn.
+    // Standalone can still supervise the direct child if nesting is unavailable.
+    let mut job = match codex_desktop_host::kill_on_close() {
+        Ok(job) => Some(job),
+        Err(error) if host.require_job => return Err(SessionError::Spawn(error)),
+        Err(_) => None,
+    };
     let mut child = command
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .spawn()
         .map_err(SessionError::Spawn)?;
     // SAFETY: use only the new child's process and primary thread handles.
-    let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
-    if assigned == 0 {
-        let error = io::Error::last_os_error();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(SessionError::Spawn(error));
+    if let Some(handle) = &job
+        && unsafe { AssignProcessToJobObject(handle.as_raw_handle(), child.as_raw_handle()) } == 0
+    {
+        if host.require_job {
+            let error = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SessionError::Spawn(error));
+        }
+        job = None;
     }
-    if stop.is_cancelled() {
-        return Err(SessionError::Disconnected);
-    }
-    match unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } {
-        1 => Ok((child, Some(job))),
-        u32::MAX => Err(SessionError::Spawn(io::Error::last_os_error())),
-        _ => Err(SessionError::Protocol(
-            "unexpected child suspend count".into(),
-        )),
-    }
+    let error = if host.stop.is_cancelled() || host.low_memory.is_cancelled() {
+        SessionError::Disconnected
+    } else {
+        // SAFETY: the child owns this primary thread, created suspended above.
+        match unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } {
+            1 => return Ok((child, job)),
+            u32::MAX => SessionError::Spawn(io::Error::last_os_error()),
+            _ => SessionError::Protocol("unexpected child suspend count".into()),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(error)
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, Sender<Result<Value, SessionError>>>>>;
@@ -349,9 +416,7 @@ type PendingMap = Arc<Mutex<HashMap<u64, Sender<Result<Value, SessionError>>>>>;
 /// Reusable transport session around a stdio-speaking JSON-RPC server.
 pub struct Session {
     writer: Mutex<BufWriter<std::process::ChildStdin>>,
-    child: Mutex<Child>,
-    #[cfg(windows)]
-    job: Mutex<Option<OwnedHandle>>,
+    process: Arc<AnalyzerProcess>,
     pending: PendingMap,
     next_id: AtomicU64,
     event_rx: Mutex<Option<Receiver<SessionEvent>>>,
@@ -362,7 +427,7 @@ pub struct Session {
     request_timeout: Option<Duration>,
     shutdown_timeout: Duration,
     shutdown_sent: AtomicBool,
-    host_shutdown: Option<CancellationToken>,
+    host_shutdown: Option<HostShutdown>,
 }
 
 // The stdout reader is the sole writer. Odd revisions identify uninterrupted
@@ -401,7 +466,7 @@ impl Session {
         // exits. Check the original child without blocking an eviction sweep.
         #[cfg(windows)]
         if self.host_shutdown.is_some()
-            && let Ok(mut child) = self.child.try_lock()
+            && let Ok(mut child) = self.process.child.try_lock()
             && let Ok(Some(_)) = child.try_wait()
         {
             self.terminated.store(true, Ordering::SeqCst);
@@ -413,7 +478,7 @@ impl Session {
     fn stopping(&self) -> bool {
         self.host_shutdown
             .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+            .is_some_and(|host| host.stop.is_cancelled() || host.low_memory.is_cancelled())
     }
 
     // Both initialize and ordinary requests can be waiting on a silent child.
@@ -449,7 +514,12 @@ impl Session {
     }
 
     pub(super) fn shutdown_if_stopping(&mut self) {
-        if self.stopping() && !thread::panicking() {
+        if self
+            .host_shutdown
+            .as_ref()
+            .is_some_and(|host| host.stop.is_cancelled())
+            && !thread::panicking()
+        {
             // Allow just the final LSP shutdown/exit exchange. The native
             // supervisor bounds blocked writes, reader joins and the total.
             self.host_shutdown = None;
@@ -627,12 +697,12 @@ impl Session {
         close_pending(&self.pending, SessionError::Disconnected);
 
         let (status, forced_shutdown) = {
-            let mut child = self.child.lock().expect("child poisoned");
+            let mut child = self.process.child.lock().expect("child poisoned");
             wait_for_child_exit_or_kill(&mut child, self.shutdown_timeout)?
         };
         #[cfg(windows)]
-        drop(self.job.lock().expect("job poisoned").take());
-        join_transport_threads(&self.reader_handle, &self.stderr_handle);
+        drop(self.process.job.lock().expect("job poisoned").take());
+        self.join_transport();
 
         if forced_shutdown {
             Err(SessionError::ProcessExitTimeout {
@@ -646,13 +716,26 @@ impl Session {
             )))
         }
     }
+
+    fn join_transport(&self) {
+        // A standalone proxy can pass its pipe handles to a descendant even
+        // when the OS denied job assignment. Under low memory, drop stdin and
+        // let the reader exit on EOF instead of blocking the memory watcher.
+        if !self
+            .host_shutdown
+            .as_ref()
+            .is_some_and(|host| host.low_memory.is_cancelled())
+        {
+            join_transport_threads(&self.reader_handle, &self.stderr_handle);
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // Close descendant pipe writers before joining either reader.
         #[cfg(windows)]
-        drop(self.job.get_mut().expect("job poisoned").take());
+        drop(self.process.job.lock().expect("job poisoned").take());
         if self.shutdown_sent.load(Ordering::SeqCst) {
             return;
         }
@@ -660,12 +743,12 @@ impl Drop for Session {
         self.terminated.store(true, Ordering::SeqCst);
         close_pending(&self.pending, SessionError::Disconnected);
 
-        if let Ok(mut child) = self.child.lock() {
+        if let Ok(mut child) = self.process.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
         }
 
-        join_transport_threads(&self.reader_handle, &self.stderr_handle);
+        self.join_transport();
     }
 }
 

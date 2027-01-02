@@ -148,14 +148,22 @@ cancelled unused opens and disconnect release unused private processes
 without waiting for the sweep. Standalone stdio has no ordinary idle timer.
 
 The MCP `pressure` tool takes no arguments. It caps existing idle intervals
-in this host at one minute from last use and reports immediate evictions.
-Running `rust-lsp-plugin pressure` broadcasts the same request to existing
-daemon and standalone hosts for the user. It updates a timestamp under
+at one minute from last use and reports immediate evictions in this host.
+Both the tool and `rust-lsp-plugin pressure` broadcast the request to existing
+daemon and standalone hosts for the user. They update a timestamp under
 `%LOCALAPPDATA%\rust-lsp-plugin\pressure` (on Unix, under `$XDG_RUNTIME_DIR`
 or `~/.cache`) without starting a host. Hosts check it once a second.
 Repeated signals neither extend nor compound the cap. Active operations
 continue, the next use restores normal idle handling and a retired private
 analyzer's tracked documents are restored on demand.
+
+On Windows both kinds of hosts subscribe to
+[`LowMemoryResourceNotification`](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-creatememoryresourcenotification).
+When Windows signals low physical memory, the host terminates its analyzers,
+including private sessions and launches in progress. Active and incoming
+tool calls return `low memory` (`cancelled`, code `-32800`, no automatic retry).
+Connections stay open. After the signal clears, a new request can start an
+analyzer and restore tracked documents. Interrupted calls are never replayed.
 
 Discovery walks the launch ancestry through wrappers, checking the Windows
 session, process creation order and liveness on open handles. It accepts
@@ -443,6 +451,7 @@ Run these checks in this directory with stable Rust and the host linker.
 cargo fmt --all --check
 cargo test --locked
 cargo test --locked --all-features
+cargo test --locked --test mcp_server_runtime pressure_cli_reaches -- --ignored
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo build --locked --release --bin rust-lsp-plugin

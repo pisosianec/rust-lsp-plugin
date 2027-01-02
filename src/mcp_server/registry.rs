@@ -1,5 +1,7 @@
 //! One saved analyzer per root and a separate document view per connection and root.
 
+#[cfg(windows)]
+mod memory;
 pub(super) mod pressure;
 mod reads;
 mod reload;
@@ -36,6 +38,7 @@ struct ClientId(u64);
 struct Registry {
     metrics: AnalyzerMetrics,
     pressure_at: Option<Instant>,
+    pressure_pending: bool,
     shutdown: Option<HostShutdown>,
     config: Option<Arc<WorkspaceSessionConfig>>,
     roots: HashMap<PathBuf, Arc<RwLock<Entry>>>,
@@ -85,6 +88,10 @@ static WARMUP_SLOTS: tokio::sync::Semaphore =
 
 fn admission_timeout() -> ServerError {
     ServerError::not_ready("workspace is busy or still loading")
+}
+
+pub(super) fn low_memory() -> ServerError {
+    ServerError::cancelled("low memory").retriable(false)
 }
 
 // One budget covers root resolution, both queues, launch and worker scheduling.
@@ -159,6 +166,16 @@ fn pressure_caps_each_idle_interval_without_extending_short_limits() {
 impl Entry {
     fn failed(&mut self, reservation: &Reservation, error: ServerError) -> ServerError {
         self.retire();
+        if reservation
+            .shutdown
+            .as_ref()
+            .is_some_and(|host| host.low_memory.is_cancelled())
+        {
+            // Deliberate eviction is not a failed launch. The next request
+            // can restore the private documents without restart backoff.
+            self.failure = None;
+            return low_memory();
+        }
         self.record_failure(&reservation.config, error.clone());
         error
     }
@@ -386,6 +403,14 @@ impl ServerState {
             .map(|host| host.token().clone())
     }
 
+    pub(super) fn memory_token(&self) -> CancellationToken {
+        self.registry()
+            .shutdown
+            .as_ref()
+            .map(|host| host.low_memory.clone())
+            .unwrap_or_default()
+    }
+
     fn attach(registry: Arc<Mutex<Registry>>) -> Self {
         let client = {
             let mut state = registry.lock().expect("registry poisoned");
@@ -451,13 +476,16 @@ impl ServerState {
             let now = Instant::now();
             registry.pressure_at = registry.pressure_at.max(pressure);
             let pressure_at = registry.pressure_at;
+            let mut busy = false;
             let mut keep = |queue: &Arc<RwLock<Entry>>| {
                 // Only reserve() can upgrade a weak queue, under this same
                 // registry lock. Never wait for an entry while holding it.
                 if Arc::strong_count(queue) != 1 {
+                    busy = true;
                     return true;
                 }
                 let Ok(mut entry) = queue.try_write() else {
+                    busy = true;
                     return true;
                 };
                 if entry.live.as_ref().is_some_and(|live| !live.healthy())
@@ -486,6 +514,9 @@ impl ServerState {
                     None => view.queue.strong_count() != 0,
                 });
             }
+            // A private request can temporarily reserve an unused saved queue.
+            // Do not lose that queue's deadline on the final pressure sweep.
+            registry.pressure_pending = pressure_at.is_some() && busy;
             registry.metrics.idle_evictions += evictions;
         }
         // Never kill a child or wait for stdio threads under the registry lock.
@@ -940,6 +971,13 @@ impl Registry {
     }
 
     fn client(&mut self, id: ClientId) -> Result<&mut Client, ServerError> {
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|host| host.low_memory.is_cancelled())
+        {
+            return Err(low_memory());
+        }
         if self.stopping() {
             return Err(ServerError::cancelled("host shutting down"));
         }
@@ -965,6 +1003,13 @@ impl Registry {
         id: ClientId,
         reservation: &Reservation,
     ) -> Result<&mut Client, ServerError> {
+        if reservation
+            .shutdown
+            .as_ref()
+            .is_some_and(|host| host.low_memory.is_cancelled())
+        {
+            return Err(low_memory());
+        }
         self.check_config(&reservation.config)?;
         self.client(id)
     }

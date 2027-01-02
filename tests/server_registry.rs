@@ -1330,6 +1330,105 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn low_memory_kills_all_analyzers_and_cancels_calls_until_recovery()
+-> Result<(), Box<dyn Error>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    let root = create_temp_workspace("low-memory");
+    let startup = create_temp_workspace("low-memory-startup");
+    fs::write(root.join("lib.rs"), "fn saved() {}")?;
+    fs::write(startup.join("mock-hold-index"), "")?;
+    let host = RustAnalyzerMcpServer::with_shutdown(Default::default());
+    host.state()
+        .set_workspace_session_config(mock_config().request_timeout(Duration::from_secs(30)));
+    let mut reader = Connection::connect(host.new_client()).await;
+    let mut editor = Connection::connect(host.new_client()).await;
+    let mut loader = Connection::connect(host.new_client()).await;
+    let edit = json!({"workspace_root":root,"document_path":"lib.rs","text":"fn unsaved() {}"});
+    editor.tool("open_document", edit.clone()).await;
+    reader
+        .begin(
+            "workspace_symbols",
+            json!({"workspace_root":root,"query":"hold_first"}),
+        )
+        .await;
+    loader
+        .begin("analyzer_status", json!({"workspace_root":startup}))
+        .await;
+    wait_for_file(&root.join("mock-reading")).await;
+    wait_for_file(&startup.join("mock-indexing")).await;
+    let starts = fs::read_to_string(root.join("mock-starts"))?
+        + &fs::read_to_string(startup.join("mock-starts"))?;
+    let handles: Vec<_> = starts
+        .lines()
+        .map(|line| {
+            // SAFETY: observe only the mock children, with no terminate access.
+            let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, line.parse().unwrap()) };
+            assert!(!raw.is_null());
+            unsafe { OwnedHandle::from_raw_handle(raw) }
+        })
+        .collect();
+    assert_eq!(handles.len(), 3);
+    let signal = |low| {
+        let state = host.state();
+        tokio::task::spawn_blocking(move || state.simulate_low_memory(low))
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        signal(true).await.unwrap();
+        for reply in [
+            reader.receive().await,
+            loader.receive().await,
+            editor
+                .call("analyzer_status", json!({"workspace_root":root}))
+                .await,
+        ] {
+            assert_eq!(reply["error"]["message"], "low memory", "{reply}");
+            assert_eq!(reply["error"]["data"]["kind"], "cancelled");
+            assert_eq!(reply["error"]["data"]["retriable"], false);
+        }
+    })
+    .await?;
+    for handle in handles {
+        // SAFETY: the observed process handle stays open for this wait.
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 1000) },
+            WAIT_OBJECT_0
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
+        2
+    );
+    signal(false).await?;
+    reader.analyzer(&root).await;
+    assert_eq!(
+        editor.tool("replace_document", edit).await["data"]["version"],
+        1
+    );
+    assert_eq!(fs::read_to_string(root.join("lib.rs"))?, "fn saved() {}");
+    assert_eq!(
+        fs::read_to_string(root.join("mock-starts"))?
+            .lines()
+            .count(),
+        4
+    );
+    reader.disconnect().await;
+    loader.disconnect().await;
+    editor.disconnect().await;
+    drop(host);
+    remove_temp_workspace(&root);
+    remove_temp_workspace(&startup);
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelling_dispatched_reads_leaves_the_same_session_usable() -> Result<(), Box<dyn Error>>
 {
