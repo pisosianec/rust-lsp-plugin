@@ -594,6 +594,32 @@ fn main() -> io::Result<()> {
                 )?;
             }
             (Some("experimental/runnables"), Some(id)) => {
+                if message["params"]["position"].is_null() {
+                    let test = |label: &str, start, end, args: &[&str]| {
+                        json!({
+                            "label": label,
+                            "kind": "cargo",
+                            "args": {"cargoArgs":["test"], "executableArgs":args, "cwd":"/workspace"},
+                            "location": {
+                                "targetUri":text_document_uri(&message),
+                                "targetRange":{"start":{"line":start,"character":0},"end":{"line":end,"character":0}},
+                                "targetSelectionRange":{"start":{"line":start,"character":3},"end":{"line":start,"character":7}}
+                            }
+                        })
+                    };
+                    let found = test("direct_case", 4, 7, &["--exact"]);
+                    write_message(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc":"2.0", "id":id, "result":[
+                                test("all_cases", 0, 20, &[]), found, found,
+                                test("generated_case", 4, 7, &["--exact"]),
+                                test("unrelated", 7, 9, &["--exact"])
+                            ]
+                        }),
+                    )?;
+                    continue;
+                }
                 write_message(
                     &mut writer,
                     &json!({
@@ -616,6 +642,10 @@ fn main() -> io::Result<()> {
                 )?;
             }
             (Some("rust-analyzer/relatedTests"), Some(id)) => {
+                if text_document_uri(&message).ends_with("/tests.rs") {
+                    write_message(&mut writer, &json!({"jsonrpc":"2.0", "id":id, "result":[]}))?;
+                    continue;
+                }
                 write_message(
                     &mut writer,
                     &json!({

@@ -15,6 +15,10 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     let file_path = workspace_root.join("src").join("lib.rs");
     fs::create_dir_all(file_path.parent().expect("src dir"))?;
     fs::write(
+        workspace_root.join("src/tests.rs"),
+        "\nfn answer() {}\n\n#[test]\nfn direct_case() {\n    answer();\n}\n",
+    )?;
+    fs::write(
         &file_path,
         "pub fn answer() -> u32 {\n    42\n}\n\npub fn use_answer() -> u32 {\n    answer()\n}\n",
     )?;
@@ -217,6 +221,46 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     assert_eq!(tests["data"][0]["label"], "cargo test related_case");
     assert_eq!(tests["data"][0]["kind"], "cargo");
     assert!(tests["data"][0].get("args").is_none());
+    assert_eq!(tests["data"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        tests["data"][1],
+        json!({
+            "label":"direct_case", "kind":"cargo", "loc":"src/lib.rs>4:3-4:7"
+        })
+    );
+    let mut paged = at.clone();
+    paged["limit"] = json!(1);
+    let first = call_tool(&mut stdin, &mut stdout, 34, "related_tests", paged.clone())?;
+    let first = &first["structuredContent"];
+    assert_eq!(first["page"]["total"], 3);
+    assert_eq!(first["incomplete"], true);
+    paged["offset"] = first["page"]["next_offset"].clone();
+    paged["limit"] = json!(2);
+    paged["detail"] = json!("full");
+    let rest = call_tool(&mut stdin, &mut stdout, 35, "related_tests", paged)?;
+    let rest = &rest["structuredContent"];
+    assert_eq!(rest["incomplete"], true);
+    assert_eq!(rest["page"]["truncated"], false);
+    assert_eq!(rest["data"][0]["location"]["range"], "4:3-4:7");
+    assert_eq!(rest["data"][1]["label"], "generated_case");
+    assert!(rest["data"][0].get("args").is_none());
+    let supplemented = call_tool(
+        &mut stdin,
+        &mut stdout,
+        36,
+        "related_tests",
+        json!({"workspace_root":workspace_root, "loc":"src/tests.rs>1:3"}),
+    )?;
+    assert_eq!(
+        supplemented["structuredContent"],
+        json!({
+            "data":[
+                {"label":"direct_case", "kind":"cargo", "loc":"src/tests.rs>4:3-4:7"},
+                {"label":"generated_case", "kind":"cargo", "loc":"src/tests.rs>4:3-4:7"}
+            ],
+            "incomplete":true
+        })
+    );
 
     let mut expand = at.clone();
     expand["search"] = json!("_print");

@@ -267,6 +267,7 @@ mod string_enum {}
 /// Maps each variant to a stable name.
 macro_rules! string_enum { () => { 42 } }
 fn parse_enum() -> i32 { string_enum!() }
+#[cfg(test)] mod tests;
 """
 
 BROKEN = """mod tools { pub struct Needed; }
@@ -373,6 +374,11 @@ def fixture(binary, root):
     source = root / "src/lib.rs"
     other = root / "src/extra.rs"
     source.write_text(FIXTURE, encoding="utf-8")
+    (root / "src/tests.rs").write_text(
+        "#[test] fn cross_file() { assert_eq!(super::middle(), super::middle()); }\n"
+        "#[test] fn unrelated() { assert!(true); }\n",
+        encoding="utf-8",
+    )
     documented = (
         "// Keep the two cases separate.\n"
         "/// Computes café.\n"
@@ -468,8 +474,15 @@ def fixture(binary, root):
         for method in ("view_hir", "view_mir"):
             result = c.call(method, **point(source, "leaf(1)", "leaf"))["data"]["text"]
             assert "leaf" in result, result[:250]
-        tests = c.call("related_tests", **middle)["data"]
-        assert any("direct" in t["label"] and t["loc"] for t in tests), tests
+        related = c.call("related_tests", **middle)
+        tests = related["data"]
+        assert related["incomplete"] and "page" not in related
+        assert sum("direct" in t["label"] and bool(t["loc"]) for t in tests) == 1, tests
+        assert sum("cross_file" in t["label"] and t["loc"].startswith("src/tests.rs>") for t in tests) == 1, tests
+        assert not any("unrelated" in t["label"] or "args" in t for t in tests), tests
+        one = c.call("related_tests", limit=1, **middle)
+        rest = c.call("related_tests", offset=one["page"]["next_offset"], **middle)
+        assert one["incomplete"] and rest["incomplete"] and one["data"] + rest["data"] == tests
         assert "digraph" in c.call("view_crate_graph", format="dot")["data"]["dot"]
         print("navigation, UTF-8, related tests and IR passed")
         clean = c.call("diagnostics", **doc)

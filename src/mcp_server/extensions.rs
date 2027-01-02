@@ -2,6 +2,7 @@
 
 mod graph;
 mod references;
+mod related;
 
 use super::query::*;
 use super::*;
@@ -189,7 +190,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Find focused tests for a changed Rust symbol before choosing filters. Static candidates only. Also check indirect and generated coverage. Runs no tests.",
+        description = "Find static test candidates including tests containing references. Keep incomplete and page when filtering. Check indirect and generated coverage separately. Runs no tests.",
         output_schema = output_schema::<RelatedTests<RelatedTest>>()
     )]
     async fn related_tests(
@@ -203,24 +204,7 @@ impl RustAnalyzerMcpServer {
             input,
             |s, path, pos, page| {
                 extension(s, "relatedTests")?;
-                let tests = s
-                    .related_tests(path, pos)?
-                    .into_iter()
-                    .map(|test| {
-                        let runnable = test.runnable;
-                        let location = runnable.location.map(|link| DocumentLocation {
-                            document_path: uri_to_path(&link.target_uri),
-                            range: normalize_range(link.target_selection_range),
-                        });
-                        RelatedTest {
-                            summary: TestSummary {
-                                label: runnable.label,
-                                kind: runnable.kind,
-                            },
-                            location,
-                        }
-                    })
-                    .collect();
+                let tests = related::find(s, path, pos)?;
                 let (tests, page) = page.items(tests)?;
                 Ok(RelatedTests {
                     tests: Paged::new(tests, page),
