@@ -8,6 +8,32 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[test]
+fn pressure_cli_signals_without_resolving_an_analyzer() -> Result<(), Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("rust-lsp-pressure-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_rust-lsp-plugin"))
+            .env("LOCALAPPDATA", &dir)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("__RUST_LSP_PLUGIN_TEST_BIN", "missing-analyzer")
+            .arg("pressure")
+            .stdin(Stdio::null())
+            .status()
+    };
+    assert!(run()?.success());
+    let marker = dir.join("rust-lsp-plugin/pressure");
+    let file = std::fs::File::options().write(true).open(&marker)?;
+    file.set_modified(std::time::UNIX_EPOCH)?;
+    drop(file);
+    assert!(run()?.success());
+    let info = std::fs::metadata(marker)?;
+    assert!(info.modified()? > std::time::UNIX_EPOCH);
+    assert_eq!(info.len(), 0);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(), Box<dyn Error>> {
     let mut child = spawn_server()?;
     let mut stdin = child.stdin.take().expect("server stdin");
@@ -98,6 +124,7 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
         "analyzer_status",
         "warm_workspace",
         "analyzer_metrics",
+        "pressure",
         "view_syntax_tree",
         "references",
         "hover",
@@ -198,7 +225,7 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
                     .is_none()
             );
         }
-        if tool["name"] != "analyzer_metrics" {
+        if tool["name"] != "analyzer_metrics" && tool["name"] != "pressure" {
             assert!(props["workspace_root"].is_object(), "{}", tool["name"]);
         }
         if tool["name"] == "hover" {
@@ -247,9 +274,10 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
             json!({"items":[{"method":"hover","loc":"a.rs>1:0","detail":"full"}]}),
         ),
         ("analyzer_metrics", json!({"detail":"invalid-detail"})),
+        ("pressure", json!({"detail":"invalid-detail"})),
     ] {
         let mut arguments = fields;
-        if name != "analyzer_metrics" {
+        if !matches!(name, "analyzer_metrics" | "pressure") {
             arguments["workspace_root"] = json!(root);
         }
         write_message(

@@ -15,7 +15,6 @@ const HOST: Desktop = Desktop {
     class: 0x0188db67_f4a1_40b1_a505_889da6ac5c4e,
 };
 const DEFAULT_IDLE_SECONDS: u64 = 25 * 60;
-const SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const ANALYZER_REQUEST_LIMIT: Duration = Duration::from_secs(60);
 
 fn idle_limit() -> Duration {
@@ -83,18 +82,7 @@ fn init(ctx: Context) -> impl Fn(NamedPipeServer) -> Session {
             .access_context(&ctx.key)
             .request_timeout(ANALYZER_REQUEST_LIMIT),
     );
-    let limit = idle_limit();
-    let registry = host.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = ctx.stop.cancelled() => return,
-                _ = tokio::time::sleep(limit.min(SWEEP_PERIOD)) => {}
-            }
-            let state = registry.state();
-            // At most one sweep in flight. The supervisor bounds shutdown.
-            let _ = tokio::task::spawn_blocking(move || state.evict_idle(limit)).await;
-        }
-    });
+    host.state()
+        .monitor_idle(Some(idle_limit()), ctx.stop.clone());
     move |pipe| Box::pin(transport::serve(host.new_client(), pipe))
 }

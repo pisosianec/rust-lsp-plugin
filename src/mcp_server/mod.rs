@@ -48,6 +48,7 @@ pub use error::{ServerError, ServerErrorKind};
 use output::{Data, RenamePreview, completed, output_schema};
 use registry::Operation;
 pub use registry::ServerState;
+pub use registry::pressure::signal_pressure;
 pub use schema::*;
 use tool::ToolId;
 
@@ -291,6 +292,7 @@ impl RustAnalyzerMcpServer {
     pub async fn serve_standalone(config: WorkspaceSessionConfig) -> ServerResult<()> {
         let stop = CancellationToken::new();
         let server = Self::for_host(HostShutdown::Standalone(stop.clone()));
+        server.state().monitor_idle(None, stop.clone());
         let _shutdown = stop.drop_guard();
         server.state.set_workspace_session_config(config);
         server.serve_stdio().await
@@ -713,6 +715,24 @@ impl RustAnalyzerMcpServer {
         completed(Data {
             data: self.state.metrics()?,
         })
+    }
+
+    #[tool(
+        output_schema = output_schema::<Data<u64>>(),
+        description = "Limit current analyzer idle intervals to one minute from last use. Return the number evicted immediately. Preserve active operations and private documents.",
+        annotations(title = "Memory Pressure")
+    )]
+    async fn pressure(
+        &self,
+        params: Parameters<input::Options>,
+    ) -> Result<CallToolResult, ErrorData> {
+        paths::begin(None, params.0.detail);
+        let state = self.state();
+        let at = std::time::Instant::now();
+        let data = tokio::task::spawn_blocking(move || state.sweep(Duration::MAX, Some(at)))
+            .await
+            .map_err(|_| ServerError::internal("pressure worker failed"))?;
+        completed(Data { data })
     }
 
     #[tool(

@@ -1,5 +1,6 @@
 //! One saved analyzer per root and a separate document view per connection and root.
 
+pub(super) mod pressure;
 mod reads;
 mod reload;
 
@@ -34,6 +35,7 @@ struct ClientId(u64);
 #[derive(Default)]
 struct Registry {
     metrics: AnalyzerMetrics,
+    pressure_at: Option<Instant>,
     shutdown: Option<HostShutdown>,
     config: Option<Arc<WorkspaceSessionConfig>>,
     roots: HashMap<PathBuf, Arc<RwLock<Entry>>>,
@@ -128,6 +130,32 @@ struct Failure {
     error: ServerError,
 }
 
+const PRESSURE_IDLE: Duration = Duration::from_secs(60);
+
+fn expired(last: Instant, now: Instant, limit: Duration, pressure: Option<Instant>) -> bool {
+    // Compare real use times instead of repeatedly ageing the same interval.
+    let limit = if pressure.is_some_and(|at| last <= at) {
+        limit.min(PRESSURE_IDLE)
+    } else {
+        limit
+    };
+    now.saturating_duration_since(last) >= limit
+}
+
+#[test]
+fn pressure_caps_each_idle_interval_without_extending_short_limits() {
+    let last = Instant::now();
+    let after = |seconds| last + Duration::from_secs(seconds);
+    let limit = Duration::from_secs(1500);
+    assert!(!expired(last, after(59), limit, Some(after(40))));
+    assert!(expired(last, after(60), limit, Some(after(59))));
+    assert!(expired(last, after(75), limit, Some(after(75))));
+    assert!(!expired(after(1), after(100), limit, Some(last)));
+    assert!(expired(after(1), after(1501), limit, Some(last)));
+    assert!(expired(last, after(5), Duration::from_secs(5), Some(last)));
+    assert!(!expired(last, after(60), limit, None));
+}
+
 impl Entry {
     fn failed(&mut self, reservation: &Reservation, error: ServerError) -> ServerError {
         self.retire();
@@ -176,20 +204,19 @@ impl Entry {
         Ok(())
     }
 
-    fn idle(&self, now: Instant, limit: Duration) -> bool {
-        if self.has_documents() {
+    fn idle(&self, now: Instant, limit: Duration, pressure_at: Option<Instant>) -> bool {
+        if self.live.is_none() {
+            return self.pending.is_empty()
+                && self.failure.as_ref().is_none_or(|failure| {
+                    now.saturating_duration_since(failure.at) >= FAILURE_WINDOW
+                });
+        }
+        let last = *self.last_used.lock().expect("usage poisoned");
+        // Ordinary expiry never interrupts a private editing session.
+        if self.has_documents() && !pressure_at.is_some_and(|at| last.is_some_and(|t| t <= at)) {
             return false;
         }
-        if self.live.is_none() {
-            return self
-                .failure
-                .as_ref()
-                .is_none_or(|failure| now.saturating_duration_since(failure.at) >= FAILURE_WINDOW);
-        }
-        self.last_used
-            .lock()
-            .expect("usage poisoned")
-            .is_none_or(|last| now.saturating_duration_since(last) >= limit)
+        last.is_none_or(|last| expired(last, now, limit, pressure_at))
     }
 
     fn session(&mut self) -> &mut WorkspaceSession {
@@ -408,14 +435,22 @@ impl ServerState {
     /// new reservations. Exclusive Arc access excludes waiters, startup and
     /// dispatched work, even after cancellation of the originating future.
     pub fn evict_idle(&self, limit: Duration) {
+        self.sweep(limit, None);
+    }
+
+    /// Shorten only the current idle interval. A successful subsequent use
+    /// starts a normal interval, even if a previous sweep had to skip a reader.
+    pub(super) fn sweep(&self, limit: Duration, pressure: Option<Instant>) -> u64 {
         let mut retired = Vec::new();
+        let mut evictions = 0;
         {
             let mut registry = self.registry();
             if registry.stopping() {
-                return;
+                return 0;
             }
             let now = Instant::now();
-            let mut evictions = 0;
+            registry.pressure_at = registry.pressure_at.max(pressure);
+            let pressure_at = registry.pressure_at;
             let mut keep = |queue: &Arc<RwLock<Entry>>| {
                 // Only reserve() can upgrade a weak queue, under this same
                 // registry lock. Never wait for an entry while holding it.
@@ -436,10 +471,11 @@ impl ServerState {
                     entry.record_failure(&dead.config, error);
                     retired.push(dead);
                 }
-                if entry.idle(now, limit) {
+                if entry.idle(now, limit, pressure_at) {
                     evictions += u64::from(entry.live.is_some());
-                    retired.extend(entry.live.take());
-                    return false;
+                    retired.extend(entry.detach());
+                    // A private view can restore its tracked text on next use.
+                    return !entry.pending.is_empty();
                 }
                 true
             };
@@ -454,6 +490,7 @@ impl ServerState {
         }
         // Never kill a child or wait for stdio threads under the registry lock.
         drop(retired);
+        evictions
     }
 
     /// A different access policy invalidates all buffers. Within one policy a

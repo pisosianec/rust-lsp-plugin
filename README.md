@@ -145,7 +145,17 @@ waits 30 seconds or the configured interval, whichever is shorter. The
 interval starts at operation completion. Queued, starting and dispatched
 work and live or recovering private buffers are protected. Last close,
 cancelled unused opens and disconnect release unused private processes
-without waiting for the sweep. No idle timer applies to standalone stdio.
+without waiting for the sweep. Standalone stdio has no ordinary idle timer.
+
+The MCP `pressure` tool takes no arguments. It caps existing idle intervals
+in this host at one minute from last use and reports immediate evictions.
+Running `rust-lsp-plugin pressure` broadcasts the same request to existing
+daemon and standalone hosts for the user. It updates a timestamp under
+`%LOCALAPPDATA%\rust-lsp-plugin\pressure` (on Unix, under `$XDG_RUNTIME_DIR`
+or `~/.cache`) without starting a host. Hosts check it once a second.
+Repeated signals neither extend nor compound the cap. Active operations
+continue, the next use restores normal idle handling and a retired private
+analyzer's tracked documents are restored on demand.
 
 Discovery walks the launch ancestry through wrappers, checking the Windows
 session, process creation order and liveness on open handles. It accepts

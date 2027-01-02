@@ -763,6 +763,7 @@ async fn warmup_returns_before_indexing_and_shares_counters_without_paths()
     let mut a = Connection::connect(host.new_client()).await;
     let mut b = Connection::connect(host.new_client()).await;
     let args = json!({ "workspace_root": root });
+    assert_eq!(b.tool("pressure", json!({})).await["data"], 0);
     let metrics = b.tool("analyzer_metrics", json!({})).await;
     assert_eq!(metrics["data"]["starts"], 0);
     fs::write(root.join("rust-analyzer.toml"), "cargo.features = [")?;
@@ -779,6 +780,7 @@ async fn warmup_returns_before_indexing_and_shares_counters_without_paths()
     let metrics = b.tool("analyzer_metrics", json!({})).await;
     assert_eq!(metrics["data"]["loading"], 1);
     assert_eq!(metrics["data"]["warmups"], 1);
+    assert_eq!(b.tool("pressure", json!({})).await["data"], 0);
     host.state().evict_idle(Duration::ZERO);
     fs::remove_file(root.join("mock-hold-index"))?;
     b.analyzer(&root).await;
@@ -793,6 +795,7 @@ async fn warmup_returns_before_indexing_and_shares_counters_without_paths()
     assert_eq!(data["reuses"], 2);
     assert!(data["startup_ms"].as_u64().unwrap() > 0);
     assert!(data.as_object().unwrap().values().all(Value::is_u64));
+    assert_eq!(b.tool("pressure", json!({})).await["data"], 0);
     host.state().evict_idle(Duration::ZERO);
     let metrics = b.tool("analyzer_metrics", json!({})).await;
     assert_eq!(metrics["data"]["idle_evictions"], 1);
@@ -804,7 +807,14 @@ async fn warmup_returns_before_indexing_and_shares_counters_without_paths()
         json!({ "workspace_root": root, "document_path": path, "text": "fn local() {}" }),
     )
     .await;
+    assert_eq!(b.tool("pressure", json!({})).await["data"], 0);
     assert_eq!(b.tool("warm_workspace", args).await["data"], "private");
+    host.state().evict_idle(Duration::ZERO);
+    assert_eq!(
+        b.tool("analyzer_metrics", json!({})).await["data"]["idle_evictions"],
+        2
+    );
+    b.analyzer(&root).await;
     assert_eq!(
         b.tool("analyzer_metrics", json!({})).await["data"]["starts"],
         1

@@ -31,6 +31,7 @@ macro_rules! tools {
 tools! {
     WarmWorkspace => warm_workspace,
     AnalyzerMetrics => analyzer_metrics,
+    Pressure => pressure,
     AnalyzerStatus => analyzer_status,
     OpenDocument => open_document,
     ChangeDocument => change_document,
@@ -70,12 +71,13 @@ impl ToolId {
                     idempotent: false,
                 }
             }
-            Self::ReloadWorkspace | Self::RebuildProcMacros | Self::CloseDocument => {
-                ToolSemantics::Mutating {
-                    destructive: false,
-                    idempotent: true,
-                }
-            }
+            Self::ReloadWorkspace
+            | Self::RebuildProcMacros
+            | Self::CloseDocument
+            | Self::Pressure => ToolSemantics::Mutating {
+                destructive: false,
+                idempotent: true,
+            },
             _ => ToolSemantics::ReadOnly,
         }
     }

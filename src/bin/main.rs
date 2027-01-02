@@ -9,6 +9,15 @@ use rust_lsp_plugin::mcp_server::{RustAnalyzerMcpServer, ServerResult, Workspace
 mod daemon;
 
 fn main() -> ServerResult<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "pressure")
+    {
+        if std::env::args_os().len() != 2 {
+            return Err("pressure takes no arguments".into());
+        }
+        return Ok(rust_lsp_plugin::mcp_server::signal_pressure()?);
+    }
     #[cfg(windows)]
     match std::env::args_os().nth(1).as_deref() {
         Some(flag) if flag == "--standalone" => return standalone(),

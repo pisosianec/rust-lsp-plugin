@@ -88,7 +88,7 @@ class Client:
         return reply["result"]
 
     def call(self, tool, **args):
-        if tool != "analyzer_metrics":
+        if tool not in ("analyzer_metrics", "pressure"):
             args["workspace_root"] = self.root
         response = self.request("tools/call", {"name": tool, "arguments": args})
         assert not response.get("isError"), tool
@@ -127,7 +127,7 @@ LEGACY = set("""
     close_document rename_symbol reload_workspace rebuild_proc_macros
 """.split())
 ADDITIONS = set("""
-    batch implementations type_definitions document_symbols read_symbol call_hierarchy
+    pressure batch implementations type_definitions document_symbols read_symbol call_hierarchy
     diagnostics code_actions resolve_code_action ssr expand_macro related_tests
     view_crate_graph view_hir view_mir
 """.split())
