@@ -535,6 +535,7 @@ def fixture(binary, root):
         assert all("document_path" not in item and item["severity"] == "error" for item in problem["items"])
         first = c.call("diagnostics", limit=1, **batch)
         rest = c.call("diagnostics", offset=first["page"]["next_offset"], **batch)
+        assert first["reliable"] and rest["reliable"] and "page" not in rest
         assert first["files"][0]["items"] + rest["files"][0]["items"] == problem["items"]
         assert first["errors"] == rest["errors"] == 2
         hidden = c.call("diagnostics", code="nonexistent", **batch)
@@ -604,6 +605,7 @@ def fixture(binary, root):
         assert not disabled["reliable"] and disabled["incomplete_reason"], disabled
         disabled_batch = c.call("diagnostics", **batch)
         assert not disabled_batch["reliable"] and disabled_batch["checked"] == 2
+        assert not c.call("diagnostics", code="nonexistent", **batch)["reliable"]
         assert all(f["incomplete_reason"] for f in disabled_batch["files"])
         assert [f["document_path"] for f in disabled_batch["files"]] == paths
         print("disabled diagnostics correctly reported incomplete")

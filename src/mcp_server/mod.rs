@@ -911,7 +911,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
             protocol_version: ProtocolVersion::default(),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             instructions: Some(
-                "Call warm_workspace once per absolute workspace_root and continue work. Use relative paths. loc = path>line:byte[-line:byte], zero-based UTF-8, end exclusive. A range as position selects its start. at = name position. Follow page.next_offset if present. detail=full restores full metadata and ungrouped locations."
+                "Call warm_workspace once per absolute workspace_root and continue work. Use relative paths. loc = path>line:byte[-line:byte], zero-based UTF-8, end exclusive. A range as position selects its start. at = name position. When filtering keep incomplete, reliable and page. Follow page.next_offset with unchanged filters. detail=full restores full metadata and ungrouped locations."
                     .into(),
             ),
             server_info: rmcp::model::Implementation::from_build_env(),
