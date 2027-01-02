@@ -466,6 +466,59 @@ fn independent_stdio_launches_share_saved_work_and_keep_private_views_separate()
 }
 
 #[test]
+fn parallel_queries_during_startup_keep_the_pipe_open() {
+    let owner = owner();
+    let root = create_temp_workspace("pipe-burst");
+    let gate = root.join("mock-hold");
+    fs::write(&gate, "").unwrap();
+    let client = connect(&owner.0, true);
+    let workspace = root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut chat = Chat::initialize(client);
+        let mut ids: std::collections::BTreeSet<_> = (2_u64..32).collect();
+        for id in &ids {
+            let request = json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "analyzer_status", "arguments": { "workspace_root": workspace } }
+            });
+            write_message(&mut chat.input, &request).unwrap();
+        }
+        // The reply proves the daemon admitted the entire burst before the
+        // analyzer was allowed to finish any request.
+        write_message(
+            &mut chat.input,
+            &json!({"jsonrpc":"2.0","id":32,"method":"ping"}),
+        )
+        .unwrap();
+        let pong = read_message(&mut chat.output).unwrap().expect("ping reply");
+        assert_eq!(pong["id"], 32);
+        assert!(pong["result"].is_object());
+        let analyzer = observe(&workspace, "mock-starts");
+        fs::remove_file(gate).unwrap();
+        let mut statuses = std::collections::BTreeSet::new();
+        while !ids.is_empty() {
+            let reply = read_message(&mut chat.output)
+                .unwrap()
+                .expect("pipe closed during burst");
+            assert!(ids.remove(&reply["id"].as_u64().unwrap()));
+            let status = &reply["result"]["structuredContent"]["data"]["status"];
+            statuses.insert(status.as_str().expect("analyzer status").to_owned());
+        }
+        assert_eq!(
+            statuses,
+            std::collections::BTreeSet::from([chat.analyzer(&workspace)])
+        );
+        chat.close();
+        tx.send(analyzer).unwrap();
+    });
+    let analyzer = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    drop(owner);
+    assert_eq!(wait(&analyzer, EXIT_LIMIT_MS), WAIT_OBJECT_0);
+    remove_temp_workspace(&root);
+}
+
+#[test]
 fn cancellation_of_the_same_request_id_is_local_to_one_pipe() {
     let mut owner = owner();
     let root = create_temp_workspace("pipe-cancel");

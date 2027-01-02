@@ -3,7 +3,8 @@
 use super::RustAnalyzerMcpServer;
 use rmcp::RoleServer;
 use rmcp::model::{
-    ClientJsonRpcMessage, ClientNotification, JsonRpcMessage, RequestId, ServerJsonRpcMessage,
+    ClientJsonRpcMessage, ClientNotification, ClientRequest, JsonRpcMessage, JsonRpcRequest,
+    RequestId, ServerJsonRpcMessage,
 };
 use rmcp::transport::{Transport, async_rw::JsonRpcMessageCodec};
 use std::collections::HashMap;
@@ -12,14 +13,13 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::bytes::BytesMut;
 use tokio_util::codec::Decoder;
 
 const FRAME_BYTES: usize = 8 * 1024 * 1024;
-const PENDING_BYTES: usize = 2 * FRAME_BYTES;
-const MAX_PENDING: usize = 16;
-const MAX_OUTPUT: usize = 16;
+const PENDING_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PENDING: usize = 128;
 const IO_LIMIT: Duration = Duration::from_secs(15);
 const INITIALIZE_LIMIT: Duration = Duration::from_secs(30);
 const REQUEST_LIMIT: Duration = Duration::from_secs(180);
@@ -51,9 +51,15 @@ async fn forward(
     destination: Destination,
 ) -> io::Result<()> {
     let mut frames = Frames::new(input);
+    // A full daemon deliberately stops reading requests. The frontend must
+    // allow that wait without relaxing the deadline on replies to Codex.
+    let write_limit = match destination {
+        Destination::Pipe => REQUEST_LIMIT,
+        Destination::Stdout => IO_LIMIT,
+    };
     while frames.read().await? {
         timeout(
-            IO_LIMIT,
+            write_limit,
             write_frame(&mut output, &frames.line, destination),
         )
         .await??;
@@ -126,26 +132,45 @@ struct Outgoing {
 
 pub(super) async fn serve(server: RustAnalyzerMcpServer, pipe: NamedPipeServer) {
     let (read, write) = tokio::io::split(pipe);
-    let (output, messages) = mpsc::channel(MAX_OUTPUT);
-    let transport = Connection {
-        frames: Frames::new(read),
-        output,
-        pending: HashMap::new(),
-        initialize_by: Some(Instant::now() + INITIALIZE_LIMIT),
-        failed: false,
-    };
+    let (transport, messages) = Connection::new(read);
     tokio::select! {
         _ = server.serve_connection(transport) => {}
         _ = write_messages(write, messages) => {}
     }
 }
 
+struct Pending {
+    deadline: Instant,
+    bytes: usize,
+    reply: mpsc::OwnedPermit<Outgoing>,
+}
+
 struct Connection<R> {
     frames: Frames<R>,
     output: mpsc::Sender<Outgoing>,
-    pending: HashMap<RequestId, (Instant, usize)>,
+    pending: HashMap<RequestId, Pending>,
+    // rmcp cancels receive whenever a reply is ready. Keep the next request
+    // and its original deadline across those polls without rereading the pipe.
+    waiting: Option<(JsonRpcRequest<ClientRequest>, Instant)>,
     initialize_by: Option<Instant>,
     failed: bool,
+}
+
+impl<R: AsyncRead + Unpin> Connection<R> {
+    fn new(read: R) -> (Self, mpsc::Receiver<Outgoing>) {
+        // Pending requests and queued replies share a single bound. Even if
+        // all requests finish together, each reply already has a slot.
+        let (output, messages) = mpsc::channel(MAX_PENDING);
+        let connection = Self {
+            frames: Frames::new(read),
+            output,
+            pending: HashMap::new(),
+            waiting: None,
+            initialize_by: Some(Instant::now() + INITIALIZE_LIMIT),
+            failed: false,
+        };
+        (connection, messages)
+    }
 }
 
 impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
@@ -155,17 +180,11 @@ impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
         &mut self,
         message: ServerJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
-        match &message {
-            JsonRpcMessage::Response(response) => {
-                self.pending.remove(&response.id);
-            }
-            JsonRpcMessage::Error(error) => {
-                self.pending.remove(&error.id);
-            }
-            _ => {}
-        }
-        // rmcp spawns send futures independently. Reserve queue capacity
-        // synchronously so a stalled reader cannot accumulate waiting tasks.
+        let pending = match &message {
+            JsonRpcMessage::Response(response) => self.pending.remove(&response.id),
+            JsonRpcMessage::Error(error) => self.pending.remove(&error.id),
+            _ => None,
+        };
         let (done, written) = oneshot::channel();
         let mut line = BoundedLine(Vec::new());
         if serde_json::to_writer(&mut line, &message).is_err() {
@@ -177,7 +196,9 @@ impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
                 deadline: Instant::now() + IO_LIMIT,
                 done,
             };
-            if self.output.try_send(frame).is_err() {
+            if let Some(request) = pending {
+                request.reply.send(frame);
+            } else if self.output.try_send(frame).is_err() {
                 self.failed = true;
             }
         }
@@ -189,18 +210,43 @@ impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
             let deadline = self
                 .pending
                 .values()
-                .map(|p| p.0)
+                .map(|p| p.deadline)
+                .chain(self.waiting.as_ref().map(|(_, end)| *end))
                 .chain(self.initialize_by)
                 .min();
+            if deadline.is_some_and(|end| end <= Instant::now()) {
+                return None;
+            }
+            if self.waiting.is_some() {
+                let bytes = self.frames.line.len();
+                if self.pending.values().map(|p| p.bytes).sum::<usize>() + bytes > PENDING_BYTES {
+                    // A response cancels this receive and releases its input
+                    // bytes in send. The next poll rechecks the same frame.
+                    sleep_until(deadline?).await;
+                    return None;
+                }
+                let reply = timeout_at(deadline?, self.output.clone().reserve_owned())
+                    .await
+                    .ok()?
+                    .ok()?;
+                let (request, deadline) = self.waiting.take()?;
+                self.pending.insert(
+                    request.id.clone(),
+                    Pending {
+                        deadline,
+                        bytes,
+                        reply,
+                    },
+                );
+                return Some(JsonRpcMessage::Request(request));
+            }
             let available = match deadline {
-                Some(end) if end <= Instant::now() => return None,
                 Some(end) => timeout_at(end, self.frames.read()).await.ok()?.ok()?,
                 None => self.frames.read().await.ok()?,
             };
             if !available {
                 return None;
             }
-            let bytes = self.frames.line.len();
             let mut line = BytesMut::from(self.frames.line.as_slice());
             let mut codec =
                 JsonRpcMessageCodec::<ClientJsonRpcMessage>::new_with_max_length(FRAME_BYTES);
@@ -208,16 +254,12 @@ impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
                 // Preserve rmcp's handling of unknown notifications.
                 continue;
             };
-            match &message {
+            match message {
                 JsonRpcMessage::Request(request) => {
-                    if self.pending.len() >= MAX_PENDING
-                        || self.pending.contains_key(&request.id)
-                        || self.pending.values().map(|p| p.1).sum::<usize>() + bytes > PENDING_BYTES
-                    {
+                    if self.pending.contains_key(&request.id) {
                         return None;
                     }
-                    self.pending
-                        .insert(request.id.clone(), (Instant::now() + REQUEST_LIMIT, bytes));
+                    self.waiting = Some((request, Instant::now() + REQUEST_LIMIT));
                 }
                 JsonRpcMessage::Notification(n)
                     if matches!(
@@ -226,10 +268,10 @@ impl<R: AsyncRead + Unpin + Send> Transport<RoleServer> for Connection<R> {
                     ) =>
                 {
                     self.initialize_by = None;
+                    return Some(JsonRpcMessage::Notification(n));
                 }
-                _ => {}
+                other => return Some(other),
             }
-            return Some(message);
         }
         None
     }
@@ -271,6 +313,93 @@ impl Write for BoundedLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pings(ids: impl IntoIterator<Item = i64>) -> Vec<u8> {
+        let mut input = Vec::new();
+        for id in ids {
+            writeln!(input, r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#).unwrap();
+        }
+        input
+    }
+
+    async fn expect_request(connection: &mut Connection<&[u8]>, id: i64) {
+        let Some(JsonRpcMessage::Request(request)) = connection.receive().await else {
+            panic!("missing request {id}");
+        };
+        assert_eq!(request.id, RequestId::Number(id));
+    }
+
+    async fn expect_waiting(connection: &mut Connection<&[u8]>) {
+        // Model rmcp selecting a response while the next request is waiting.
+        tokio::task::yield_now().await;
+        tokio::select! {
+            biased;
+            _ = connection.receive() => panic!("request admitted or connection closed at capacity"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(connection.waiting.is_some());
+    }
+
+    fn pong(id: i64) -> ServerJsonRpcMessage {
+        JsonRpcMessage::response(rmcp::model::ServerResult::empty(()), RequestId::Number(id))
+    }
+
+    #[tokio::test]
+    async fn all_128_replies_fit_and_the_next_request_resumes_after_dequeue() {
+        let input = pings(1..=129);
+        let (mut connection, mut output) = Connection::new(input.as_slice());
+        for id in 1..=128 {
+            expect_request(&mut connection, id).await;
+        }
+        expect_waiting(&mut connection).await;
+        let replies: Vec<_> = (1..=128)
+            .rev()
+            .map(|id| tokio::spawn(connection.send(pong(id))))
+            .collect();
+        assert_eq!(output.len(), 128);
+        expect_waiting(&mut connection).await;
+        for (id, reply) in (1..=128).rev().zip(replies) {
+            let frame = output.try_recv().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&frame.line).unwrap()["id"],
+                id
+            );
+            frame.done.send(()).unwrap();
+            reply.await.unwrap().unwrap();
+            if id == 128 {
+                expect_request(&mut connection, 129).await;
+            }
+        }
+        assert!(connection.receive().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn combined_input_limit_holds_the_next_frame_until_a_reply() {
+        let input = pings(1..=18);
+        let (mut connection, _output) = Connection::new(input.as_slice());
+        // Simulate full frames without allocating 128 MiB in the test.
+        for id in 1..=16 {
+            expect_request(&mut connection, id).await;
+            connection
+                .pending
+                .get_mut(&RequestId::Number(id))
+                .unwrap()
+                .bytes = FRAME_BYTES;
+        }
+        assert_eq!(PENDING_BYTES, 128 * 1024 * 1024);
+        expect_waiting(&mut connection).await;
+        drop(connection.send(pong(1)));
+        expect_request(&mut connection, 17).await;
+        expect_request(&mut connection, 18).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_outstanding_ids_still_close_the_connection() {
+        let input = pings([1, 1]);
+        let (mut connection, _output) = Connection::new(input.as_slice());
+        expect_request(&mut connection, 1).await;
+        assert!(connection.receive().await.is_none());
+    }
 
     #[tokio::test]
     async fn truncated_or_oversized_input_is_never_forwarded() {

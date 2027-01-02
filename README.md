@@ -188,13 +188,20 @@ On daemon loss the frontend reports the loss of private buffers on stderr
 and exits. Initialize a fresh client and explicitly open any current unsaved
 text. Only a fresh launch can start a replacement daemon.
 
-The host admits 16 connections including handshakes. Each has up to 16 pending
-requests (16 MiB combined input), 16 queued replies or notifications and an
-8 MiB line limit including newline. Startup has a 5 s budget including a 2 s
-handshake. MCP initialization has 30 s, partial frames and writes 15 s, and
-pending requests 180 s. Overflow, incomplete frames, duplicate outstanding
-IDs and timeouts close the affected connection. An initialized idle chat has
-no request deadline. Supervised LSP response waits have a 60 s timeout.
+The host admits 16 connections including handshakes. Each connection allows
+128 pending requests with up to 128 MiB of combined input. Each request
+reserves a reply slot until the writer dequeues its response. Queued replies
+and notifications share those 128 slots. At capacity the next request waits
+in the transport, preserving its ID and deadline. Later frames, including
+cancellations behind that request, wait in order until capacity returns.
+Each frame is limited to 8 MiB including newline.
+
+Startup has a 5 s budget including a 2 s handshake. MCP initialization has
+30 s, partial frames and reply writes 15 s, and pending requests 180 s.
+Frontend writes to the daemon allow 180 s for a full pipe to drain. Oversized
+or incomplete frames, duplicate outstanding IDs and timeouts close the
+affected connection. An initialized idle chat has no request deadline.
+Supervised LSP response waits have a 60 s timeout.
 
 The MCP host discards analyzer stderr and raw LSP notifications after tracking
 progress and healthy intervals from server status. Each
