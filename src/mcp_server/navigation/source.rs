@@ -3,6 +3,46 @@
 use super::*;
 use crate::mcp_server::snapshot::{Snapshot, fingerprint};
 
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Source {
+    #[serde(serialize_with = "paths::serialize")]
+    document_path: PathBuf,
+    symbol: String,
+    #[serde(flatten)]
+    snapshot: SnapshotInfo,
+    #[serde(flatten)]
+    declaration: Declaration,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct CompactSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
+    #[serde(flatten)]
+    snapshot: Option<SnapshotInfo>,
+    #[serde(flatten)]
+    declaration: Declaration,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Declaration {
+    range: TextRange,
+    revision: String,
+    text: String,
+}
+
+impl Compact for Source {
+    type Output = CompactSource;
+
+    fn compact(self, view: &View) -> CompactSource {
+        CompactSource {
+            symbol: (!view.named()).then_some(self.symbol),
+            snapshot: self.snapshot.compact(),
+            declaration: self.declaration,
+        }
+    }
+}
+
 pub(super) fn read(
     session: &WorkspaceSession,
     path: &Path,
@@ -10,7 +50,7 @@ pub(super) fn read(
     position: Option<Position>,
     revision: Option<&str>,
     page: Page,
-) -> ResultOf<Value> {
+) -> ResultOf<Paged<Source>> {
     if name.is_none() && position.is_none() || name.is_some_and(|n| n.trim().is_empty()) {
         return Err(invalid(
             "provide a symbol name or a position on its declaration",
@@ -29,9 +69,9 @@ pub(super) fn read(
         session.document_symbols_for(document.id.clone())?,
     );
     document.check_unchanged()?;
-    let symbol = select(&symbols, name, position)?;
-    let start = byte_offset(&document.text, to_lsp_position(symbol.range.start))?;
-    let end = byte_offset(&document.text, to_lsp_position(symbol.range.end))?;
+    let entry = select(&symbols, name, position)?;
+    let start = byte_offset(&document.text, to_lsp_position(entry.range.start))?;
+    let end = byte_offset(&document.text, to_lsp_position(entry.range.end))?;
     let source = document
         .text
         .get(start..end)
@@ -44,10 +84,17 @@ pub(super) fn read(
         ));
     }
     let (text, page) = page.source(source)?;
-    Ok(json!({"data":{
-        "document_path":document.path, "symbol":symbol.name, "range":symbol.range,
-        "source":document.source(), "version":document.version, "revision":key, "text":text
-    }, "page":page}))
+    let data = Source {
+        snapshot: SnapshotInfo::from(&document),
+        document_path: document.path,
+        symbol: entry.symbol.name.clone(),
+        declaration: Declaration {
+            range: entry.range.clone(),
+            revision: key,
+            text: text.to_owned(),
+        },
+    };
+    Ok(Paged::new(data, page))
 }
 
 fn select<'a>(
@@ -55,7 +102,8 @@ fn select<'a>(
     name: Option<&str>,
     position: Option<Position>,
 ) -> ResultOf<&'a OutlineSymbol> {
-    let mut matches = symbols.iter().filter(|symbol| {
+    let mut matches = symbols.iter().filter(|entry| {
+        let symbol = &entry.symbol;
         let range = &symbol.location.range;
         name.is_none_or(|name| symbol.name == name)
             && position.is_none_or(|at| {

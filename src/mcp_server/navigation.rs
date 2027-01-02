@@ -14,14 +14,13 @@ use lsp_types::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 type ResultOf<T> = Result<T, WorkspaceSessionError>;
 
 #[derive(Deserialize, JsonSchema)]
 struct ImplementationsInput {
     #[serde(flatten)]
-    target: DocumentPositionInput,
+    target: input::Point,
     #[serde(default)]
     mode: implementations::Mode,
     #[serde(flatten)]
@@ -29,31 +28,33 @@ struct ImplementationsInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct SymbolsInput {
-    #[serde(flatten)]
-    document: DocumentInput,
-    #[serde(flatten)]
-    page: Page,
-}
-
-#[derive(Deserialize, JsonSchema)]
+#[schemars(extend("allOf" = [
+    {"anyOf":[{"required":["symbol"]}, {"required":["position"]}, input::located()]},
+    {"not":{"allOf":[{"required":["position"]}, input::located()]}}
+]))]
 struct SourceInput {
     #[serde(flatten)]
-    document: DocumentInput,
+    target: input::OptionalPoint,
     /// Exact document_symbols name. Add position if the name is ambiguous.
     symbol: Option<String>,
-    /// Name position (at from document_symbols).
-    position: Option<TextPosition>,
     /// Copy data.revision when continuing a page.
     revision: Option<String>,
     #[serde(flatten)]
     page: Page,
 }
 
-#[derive(
-    Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
-)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+enum DirectionInput {
+    In,
+    Out,
+    Both,
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(from = "DirectionInput", rename_all = "snake_case")]
 enum Direction {
     Incoming,
     Outgoing,
@@ -61,10 +62,20 @@ enum Direction {
     Both,
 }
 
+impl From<DirectionInput> for Direction {
+    fn from(input: DirectionInput) -> Self {
+        match input {
+            DirectionInput::In | DirectionInput::Incoming => Self::Incoming,
+            DirectionInput::Out | DirectionInput::Outgoing => Self::Outgoing,
+            DirectionInput::Both => Self::Both,
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct CallsInput {
     #[serde(flatten)]
-    target: DocumentPositionInput,
+    target: input::Point,
     #[serde(default)]
     direction: Direction,
     #[serde(flatten)]
@@ -75,70 +86,57 @@ struct CallsInput {
 impl RustAnalyzerMcpServer {
     #[tool(
         description = "Find implementations. Fast uses LSP. Extended also checks local trait and type impls in referenced files. See limitations.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<implementations::Matches<DocumentLocation>>()
     )]
     async fn implementations(
         &self,
-        params: Parameters<ImplementationsInput>,
+        params: Parameters<input::Request<ImplementationsInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ImplementationsInput { target, mode, page } = params.0;
-        let path = checked_document_path(target.document_path)?;
-        let position = to_lsp_position(target.position);
-        self.query(target.workspace_root, "implementations", move |s| {
-            implementations::find(s, &path, position, mode, page)
+        let (root, ImplementationsInput { target, mode, page }) = params.0.split()?;
+        let (path, position) = target.resolve(&root)?;
+        self.query(root, ToolId::Implementations, move |s| {
+            implementations::find(s, &path, to_lsp_position(position), mode, page)
         })
         .await
     }
 
     #[tool(
         description = "Outline a file. Pass at as position to read_symbol or call_hierarchy. detail=full includes name and declaration ranges.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<Vec<OutlineSymbol>>>()
     )]
     async fn document_symbols(
         &self,
-        params: Parameters<SymbolsInput>,
+        params: Parameters<input::Request<input::PagedInput<input::File>>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let SymbolsInput { document, page } = params.0;
-        let path = checked_document_path(document.document_path)?;
-        self.query(document.workspace_root, "document_symbols", move |s| {
+        let (root, input::PagedInput { target, page }) = params.0.split()?;
+        let path = target.resolve(&root)?;
+        self.query(root, ToolId::DocumentSymbols, move |s| {
             let (data, page) = page.items(document_symbols(s, &path)?)?;
-            Ok(json!({ "data": data, "page": page }))
+            Ok(Paged::new(data, page))
         })
         .await
     }
 
     #[tool(
         description = "Read one Rust declaration with attached comments and attributes by symbol or position. Continue with page.next_offset and data.revision. Limit is in UTF-8 bytes (4096 default, 8192 max).",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<source::Source>>()
     )]
     async fn read_symbol(
         &self,
-        params: Parameters<SourceInput>,
+        params: Parameters<input::Request<SourceInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let SourceInput {
-            document,
-            symbol,
-            position,
-            revision,
-            page,
-        } = params.0;
-        let path = checked_document_path(document.document_path)?;
-        self.query(document.workspace_root, "read_symbol", move |s| {
+        let (
+            root,
+            SourceInput {
+                target,
+                symbol,
+                revision,
+                page,
+            },
+        ) = params.0.split()?;
+        let (path, position) = target.optional(&root)?;
+        paths::record_named(symbol.is_some());
+        self.query(root, ToolId::ReadSymbol, move |s| {
             source::read(
                 s,
                 &path,
@@ -153,26 +151,23 @@ impl RustAnalyzerMcpServer {
 
     #[tool(
         description = "Trace direct callers (in) and callees (out) by root. sites belong to the caller. Use references for non-call uses.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Calls>()
     )]
     async fn call_hierarchy(
         &self,
-        params: Parameters<CallsInput>,
+        params: Parameters<input::Request<CallsInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let CallsInput {
-            target,
-            direction,
-            page,
-        } = params.0;
-        let path = checked_document_path(target.document_path)?;
-        let position = to_lsp_position(target.position);
-        self.query(target.workspace_root, "call_hierarchy", move |s| {
-            calls(s, &path, position, direction, page)
+        let (
+            root,
+            CallsInput {
+                target,
+                direction,
+                page,
+            },
+        ) = params.0.split()?;
+        let (path, position) = target.resolve(&root)?;
+        self.query(root, ToolId::CallHierarchy, move |s| {
+            calls(s, &path, to_lsp_position(position), direction, page)
         })
         .await
     }
@@ -204,18 +199,72 @@ pub(super) fn type_definitions(
     Ok(normalize_definitions(response))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 pub(super) struct OutlineSymbol {
-    pub(super) name: String,
-    kind: String,
-    location: DocumentLocation,
+    #[serde(flatten)]
+    pub(super) symbol: SymbolSummary,
     pub(super) range: TextRange,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    container_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     depth: Option<usize>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct OutlineEntry {
+    name: String,
+    kind: String,
+    #[serde(flatten)]
+    target: OutlineTarget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth: Option<usize>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+enum OutlineTarget {
+    Local { at: TextPosition },
+    External { loc: String },
+}
+
+impl Compact for Vec<OutlineSymbol> {
+    type Output = Vec<OutlineEntry>;
+
+    fn compact(self, view: &View) -> Self::Output {
+        let mut parents = BTreeMap::new();
+        self.into_iter()
+            .map(|entry| {
+                let symbol = entry.symbol;
+                let mut parent = symbol.container_name;
+                if let Some(depth) = entry.depth {
+                    // A page may start inside a declaration whose parent is off-page.
+                    parents.retain(|level, _| *level < depth);
+                    if depth > 0 && parents.get(&(depth - 1)) == parent.as_ref() {
+                        parent = None;
+                    }
+                    parents.insert(depth, symbol.name.clone());
+                }
+                let target = if view.is_document(&symbol.location.document_path) {
+                    OutlineTarget::Local {
+                        at: symbol.location.range.start,
+                    }
+                } else {
+                    OutlineTarget::External {
+                        loc: view.loc(&symbol.location),
+                    }
+                };
+                OutlineEntry {
+                    name: symbol.name,
+                    kind: compact_kind(symbol.kind),
+                    target,
+                    parent,
+                    depth: entry.depth.filter(|depth| *depth > 0),
+                }
+            })
+            .collect()
+    }
 }
 
 pub(super) fn document_symbols(s: &WorkspaceSession, path: &Path) -> ResultOf<Vec<OutlineSymbol>> {
@@ -228,17 +277,12 @@ fn outline(path: &Path, response: Option<DocumentSymbolResponse>) -> Vec<Outline
         None => Vec::new(),
         Some(DocumentSymbolResponse::Flat(symbols)) => symbols
             .into_iter()
-            .map(|symbol| {
-                let location = normalize_location(symbol.location);
-                OutlineSymbol {
-                    name: symbol.name,
-                    kind: symbol_kind_name(symbol.kind),
-                    range: location.range.clone(),
-                    location,
-                    container_name: symbol.container_name,
-                    detail: None,
-                    depth: None,
-                }
+            .map(normalize_flat_symbol)
+            .map(|symbol| OutlineSymbol {
+                range: symbol.location.range.clone(),
+                symbol,
+                detail: None,
+                depth: None,
             })
             .collect(),
         Some(DocumentSymbolResponse::Nested(symbols)) => {
@@ -258,14 +302,16 @@ fn append_symbols(
 ) {
     for symbol in symbols {
         out.push(OutlineSymbol {
-            name: symbol.name.clone(),
-            kind: symbol_kind_name(symbol.kind),
-            location: DocumentLocation {
-                document_path: path.to_owned(),
-                range: normalize_range(symbol.selection_range),
+            symbol: SymbolSummary {
+                name: symbol.name.clone(),
+                kind: symbol_kind_name(symbol.kind),
+                location: DocumentLocation {
+                    document_path: path.to_owned(),
+                    range: normalize_range(symbol.selection_range),
+                },
+                container_name: container.map(str::to_owned),
             },
             range: normalize_range(symbol.range),
-            container_name: container.map(str::to_owned),
             detail: symbol.detail,
             depth: Some(depth),
         });
@@ -295,12 +341,99 @@ fn call_symbol(item: &CallHierarchyItem) -> SymbolSummary {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum EdgeDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Serialize, JsonSchema)]
 struct Call {
-    direction: Direction,
+    direction: EdgeDirection,
     from: SymbolSummary,
     to: SymbolSummary,
     from_ranges: Vec<TextRange>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Calls {
+    #[serde(flatten)]
+    edges: Paged<Vec<Call>>,
+    direction: Direction,
+    prepared: usize,
+    roots_truncated: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct GroupedCalls {
+    #[serde(flatten)]
+    groups: Paged<Vec<CallGroup>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    roots_truncated: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CallGroup {
+    root: CompactSymbol,
+    #[serde(rename = "in", skip_serializing_if = "Vec::is_empty")]
+    incoming: Vec<CallPeer>,
+    #[serde(rename = "out", skip_serializing_if = "Vec::is_empty")]
+    outgoing: Vec<CallPeer>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CallPeer {
+    #[serde(flatten)]
+    symbol: CompactSymbol,
+    sites: Vec<TextRange>,
+}
+
+impl Compact for Calls {
+    type Output = GroupedCalls;
+
+    fn compact(self, view: &View) -> GroupedCalls {
+        GroupedCalls {
+            groups: self.edges.map_compact(|edges| group_calls(edges, view)),
+            prepared: (self.roots_truncated || self.prepared != 1).then_some(self.prepared),
+            roots_truncated: self.roots_truncated,
+        }
+    }
+}
+
+fn group_calls(edges: Vec<Call>, view: &View) -> Vec<CallGroup> {
+    let mut groups: Vec<CallGroup> = Vec::new();
+    for edge in edges {
+        let (root, peer) = match edge.direction {
+            EdgeDirection::Incoming => (edge.to, edge.from),
+            EdgeDirection::Outgoing => (edge.from, edge.to),
+        };
+        let root = root.compact(view);
+        let index = groups
+            .iter()
+            .position(|group| group.root == root)
+            .unwrap_or_else(|| {
+                groups.push(CallGroup {
+                    root,
+                    incoming: Vec::new(),
+                    outgoing: Vec::new(),
+                });
+                groups.len() - 1
+            });
+        let group = &mut groups[index];
+        let peers = match edge.direction {
+            EdgeDirection::Incoming => &mut group.incoming,
+            EdgeDirection::Outgoing => &mut group.outgoing,
+        };
+        // Each row holds one chunk of sites in the caller, including outgoing edges.
+        peers.push(CallPeer {
+            symbol: peer.compact(view),
+            sites: edge.from_ranges,
+        });
+    }
+    groups
 }
 
 // Bound fan-out for ambiguous selections. Large sets of call sites stay
@@ -310,7 +443,7 @@ const SITES_PER_ROW: usize = 64;
 
 fn append_calls(
     out: &mut Vec<Call>,
-    direction: Direction,
+    direction: EdgeDirection,
     from: &CallHierarchyItem,
     to: &CallHierarchyItem,
     mut ranges: Vec<Range>,
@@ -336,7 +469,7 @@ fn calls(
     position: Position,
     direction: Direction,
     page: Page,
-) -> ResultOf<Value> {
+) -> ResultOf<Calls> {
     require(s, "callHierarchyProvider")?;
     let mut roots = s
         .request_typed::<request::CallHierarchyPrepare>(CallHierarchyPrepareParams {
@@ -364,7 +497,7 @@ fn calls(
             for call in incoming.unwrap_or_default() {
                 append_calls(
                     &mut edges,
-                    Direction::Incoming,
+                    EdgeDirection::Incoming,
                     &call.from,
                     root,
                     call.from_ranges,
@@ -382,7 +515,7 @@ fn calls(
             for call in outgoing.unwrap_or_default() {
                 append_calls(
                     &mut edges,
-                    Direction::Outgoing,
+                    EdgeDirection::Outgoing,
                     root,
                     &call.to,
                     call.from_ranges,
@@ -397,8 +530,10 @@ fn calls(
             .then_with(|| location_key(&a.to.location).cmp(&location_key(&b.to.location)))
     });
     let (data, page) = page.items(edges)?;
-    Ok(json!({
-        "data": data, "page": page, "direction": direction,
-        "prepared": roots.len(), "roots_truncated": roots.len() > MAX_CALL_ROOTS,
-    }))
+    Ok(Calls {
+        edges: Paged::new(data, page),
+        direction,
+        prepared: roots.len(),
+        roots_truncated: roots.len() > MAX_CALL_ROOTS,
+    })
 }

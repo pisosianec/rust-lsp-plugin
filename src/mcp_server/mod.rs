@@ -1,18 +1,20 @@
 //! MCP server runtime scaffolding built on `rmcp`.
 
 mod cargo_settings;
-mod compact;
 mod diagnostics;
 mod error;
 mod extensions;
 mod identity;
+mod input;
 mod inspect;
 mod navigation;
+mod output;
 mod paths;
 mod query;
 mod registry;
 mod schema;
 mod snapshot;
+mod tool;
 
 use crate::lsp_client::session::HostShutdown;
 use crate::lsp_client::workspace::CargoSettings;
@@ -32,7 +34,7 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::{IntoTransport, stdio};
-use rmcp::{ErrorData, Json, RoleServer, ServerHandler, ServiceExt};
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use rmcp_macros::{tool, tool_router};
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -43,9 +45,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub use error::{ServerError, ServerErrorKind};
+use output::{Data, RenamePreview, completed, output_schema};
 use registry::Operation;
 pub use registry::ServerState;
 pub use schema::*;
+use tool::ToolId;
 
 /// Fallible result used by the MCP server runtime.
 pub type ServerResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -54,7 +58,6 @@ const DEFAULT_WORKSPACE_READY_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_WORKSPACE_LOADING_TIMEOUT: Duration = Duration::from_secs(60);
 const LOADING_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
-const RELOAD_WORKSPACE: &str = "reload_workspace";
 
 /// Configuration used to create per-workspace rust-analyzer sessions on demand.
 #[derive(Clone, PartialEq, Eq)]
@@ -206,12 +209,16 @@ impl RustAnalyzerMcpServer {
             + Self::navigation_router()
             + Self::inspect_router();
         for route in routes.map.values_mut() {
-            compact::describe(&mut route.attr);
+            let tool = &mut route.attr;
+            let id = ToolId::parse(&tool.name).expect("registered tool has a ToolId");
+            let annotations = tool.annotations.take().unwrap_or_default();
+            tool.annotations = Some(id.semantics().hints(annotations));
+            input::describe(tool);
         }
         routes
     }
 
-    /// Creates a server with empty runtime state and an extendable tool router.
+    /// Creates a server with empty runtime state and the registered MCP tools.
     pub fn new() -> Self {
         Self {
             state: Arc::new(ServerState::default()),
@@ -248,7 +255,7 @@ impl RustAnalyzerMcpServer {
     async fn read_workspace<T, F>(
         &self,
         root: PathBuf,
-        operation: &'static str,
+        operation: ToolId,
         f: F,
     ) -> Result<T, ErrorData>
     where
@@ -261,13 +268,13 @@ impl RustAnalyzerMcpServer {
                 f(session)
             })
             .await
-            .map_err(|error| error.with_operation(operation).into())
+            .map_err(|error| error.with_operation(operation.name()).into())
     }
 
     async fn with_workspace_session_blocking<T, F>(
         &self,
         root: PathBuf,
-        operation: impl Into<Operation>,
+        operation: Operation,
         f: F,
     ) -> Result<T, ErrorData>
     where
@@ -275,7 +282,7 @@ impl RustAnalyzerMcpServer {
         F: FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError> + Send + 'static,
     {
         self.state
-            .run_async(root, operation.into(), f)
+            .run_async(root, operation, f)
             .await
             .map_err(ErrorData::from)
     }
@@ -676,71 +683,51 @@ fn normalize_text_edit(edit: TextEdit) -> TextEditSummary {
 #[tool_router]
 impl RustAnalyzerMcpServer {
     #[tool(
-        name = "warm_workspace",
+        output_schema = output_schema::<Data<WarmupState>>(),
         description = "At the start of Rust work, schedule saved analysis for the intended absolute workspace root while reading documentation. No polling is needed. Normal queries join the same launch.",
-        annotations(
-            title = "Warm Rust Workspace",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        annotations(title = "Warm Rust Workspace")
     )]
     async fn warm_workspace(
         &self,
-        params: Parameters<WorkspaceRootInput>,
-    ) -> Result<Json<ReadOnlyToolResult<WarmupState>>, ErrorData> {
+        params: Parameters<input::Request<input::Empty>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (root, _) = params.0.split()?;
         let data = self
             .state
-            .warm(params.0.workspace_root)
+            .warm(root)
             .await
-            .map_err(|error| error.with_operation("warm_workspace"))?;
-        Ok(Json(ReadOnlyToolResult {
-            data,
-            execution: Default::default(),
-        }))
+            .map_err(|error| error.with_operation(ToolId::WarmWorkspace.name()))?;
+        completed(Data { data })
     }
 
     #[tool(
-        name = "analyzer_metrics",
+        output_schema = output_schema::<Data<AnalyzerMetrics>>(),
         description = "Read aggregate runtime counters without starting an analyzer or refreshing its idle timer.",
-        annotations(
-            title = "Analyzer Metrics",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        annotations(title = "Analyzer Metrics")
     )]
     async fn analyzer_metrics(
         &self,
-    ) -> Result<Json<ReadOnlyToolResult<AnalyzerMetrics>>, ErrorData> {
-        Ok(Json(ReadOnlyToolResult {
+        params: Parameters<input::Options>,
+    ) -> Result<CallToolResult, ErrorData> {
+        paths::begin(None, params.0.detail);
+        completed(Data {
             data: self.state.metrics()?,
-            execution: Default::default(),
-        }))
+        })
     }
 
     #[tool(
-        name = "open_document",
+        output_schema = output_schema::<Data<OpenDocumentSummary>>(),
         description = "Open an in-memory document for this connection. All tools for this workspace see the private buffers until closed. Saved files need no open_document call.",
-        annotations(
-            title = "Open Document",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        annotations(title = "Open Document")
     )]
     async fn open_document(
         &self,
-        params: Parameters<OpenDocumentInput>,
-    ) -> Result<Json<MutatingToolResult<OpenDocumentSummary>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
+        params: Parameters<input::Request<input::Open>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (workspace_root, params) = params.0.split()?;
+        let document_path = params.contents.file.resolve(&workspace_root)?;
         let language_id = params.language_id.unwrap_or_else(|| "rust".to_owned());
-        let text = params.text;
+        let text = params.contents.text;
         let result = self
             .with_workspace_session_blocking(workspace_root, Operation::Open, move |session| {
                 let tracked = session.open_document(&document_path, language_id, 0, text)?;
@@ -751,34 +738,23 @@ impl RustAnalyzerMcpServer {
             })
             .await?;
 
-        Ok(Json(MutatingToolResult {
-            data: result,
-            execution: Default::default(),
-            workspace_edit: None,
-        }))
+        completed(Data { data: result })
     }
 
     #[tool(
-        name = "change_document",
+        output_schema = output_schema::<Data<ChangeDocumentSummary>>(),
         description = "Replace the full contents of an already-open document. The version must be strictly greater than the previous version.",
-        annotations(
-            title = "Change Document",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        annotations(title = "Change Document")
     )]
     async fn change_document(
         &self,
-        params: Parameters<ChangeDocumentInput>,
-    ) -> Result<Json<MutatingToolResult<ChangeDocumentSummary>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
+        params: Parameters<input::Request<input::Change>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (workspace_root, params) = params.0.split()?;
+        let document_path = params.contents.file.resolve(&workspace_root)?;
         let version = params.version;
-        let text = params.text;
-        let operation = Operation::Document("change_document", document_path.clone());
+        let text = params.contents.text;
+        let operation = Operation::Document(ToolId::ChangeDocument, document_path.clone());
         let result = self
             .with_workspace_session_blocking(workspace_root, operation, move |session| {
                 let tracked = session.change_document(&document_path, version, text)?;
@@ -789,33 +765,22 @@ impl RustAnalyzerMcpServer {
             })
             .await?;
 
-        Ok(Json(MutatingToolResult {
-            data: result,
-            execution: Default::default(),
-            workspace_edit: None,
-        }))
+        completed(Data { data: result })
     }
 
     #[tool(
-        name = "replace_document",
+        output_schema = output_schema::<Data<ChangeDocumentSummary>>(),
         description = "Replace the full contents of an already-open document. The version is auto-incremented internally.",
-        annotations(
-            title = "Replace Document",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
+        annotations(title = "Replace Document")
     )]
     async fn replace_document(
         &self,
-        params: Parameters<ReplaceDocumentInput>,
-    ) -> Result<Json<MutatingToolResult<ChangeDocumentSummary>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
+        params: Parameters<input::Request<input::Contents>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (workspace_root, params) = params.0.split()?;
+        let document_path = params.file.resolve(&workspace_root)?;
         let text = params.text;
-        let operation = Operation::Document("replace_document", document_path.clone());
+        let operation = Operation::Document(ToolId::ReplaceDocument, document_path.clone());
         let result = self
             .with_workspace_session_blocking(workspace_root, operation, move |session| {
                 let tracked = session.replace_document(&document_path, text)?;
@@ -826,156 +791,118 @@ impl RustAnalyzerMcpServer {
             })
             .await?;
 
-        Ok(Json(MutatingToolResult {
-            data: result,
-            execution: Default::default(),
-            workspace_edit: None,
-        }))
+        completed(Data { data: result })
     }
 
     #[tool(
-        name = "close_document",
+        output_schema = output_schema::<Data<CloseDocumentSummary>>(),
         description = "Stop synchronizing an open document with the workspace rust-analyzer session and release its tracked state. Idempotent: closing an already-closed document succeeds with already_closed set to true.",
-        annotations(
-            title = "Close Document",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        annotations(title = "Close Document")
     )]
     async fn close_document(
         &self,
-        params: Parameters<DocumentInput>,
-    ) -> Result<Json<MutatingToolResult<CloseDocumentSummary>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
+        params: Parameters<input::Request<input::File>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (workspace_root, file) = params.0.split()?;
+        let document_path = file.resolve(&workspace_root)?;
         let result = self
             .state
             .close_document(workspace_root, document_path)
             .await?;
 
-        Ok(Json(MutatingToolResult {
-            data: result,
-            execution: Default::default(),
-            workspace_edit: None,
-        }))
+        completed(Data { data: result })
     }
 
     #[tool(
-        name = "rename_symbol",
+        output_schema = output_schema::<RenamePreview>(),
         description = "Preview a symbol rename across this connection's workspace view. Returns edits without applying them to files or buffers.",
-        annotations(
-            title = "Preview Rename",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        annotations(title = "Preview Rename")
     )]
     async fn rename_symbol(
         &self,
-        params: Parameters<RenameSymbolInput>,
-    ) -> Result<Json<MutatingToolResult<RenameSummary>>, ErrorData> {
-        let params = params.0;
-        let workspace_root = params.workspace_root;
-        let document_path = checked_document_path(params.document_path)?;
-        let position = to_lsp_position(params.position);
+        params: Parameters<input::Request<input::Rename>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (workspace_root, params) = params.0.split()?;
+        let (document_path, position) = params.target.resolve(&workspace_root)?;
+        let position = to_lsp_position(position);
         let new_name = params.new_name;
-        self.read_workspace(workspace_root, "rename_symbol", move |session| {
+        self.query(workspace_root, ToolId::RenameSymbol, move |session| {
             query::require(session, "renameProvider")?;
             let edit = session.rename(&document_path, position, &new_name)?;
-            let preview = MutatingToolResult {
+            let preview = RenamePreview {
                 data: RenameSummary { new_name },
-                execution: Default::default(),
                 workspace_edit: edit.map(normalize_workspace_edit),
             };
-            if serde_json::to_vec(&preview)
-                .map_err(|_| query::protocol("invalid rename preview"))?
-                .len()
+            if serde_json::to_vec(&output::Executed {
+                result: &preview,
+                execution: Default::default(),
+            })
+            .map_err(|_| query::protocol("invalid rename preview"))?
+            .len()
                 > query::RESPONSE_BUDGET
             {
                 return Err(query::invalid(
                     "rename preview exceeds 512 KiB, no partial edits returned",
                 ));
             }
-            Ok(Json(preview))
+            Ok(preview)
         })
         .await
     }
 
     #[tool(
-        name = "reload_workspace",
+        output_schema = output_schema::<Data<()>>(),
         description = "Ask rust-analyzer to reload the workspace configuration. Use this after Cargo.toml or project-level configuration changes.",
-        annotations(
-            title = "Reload Workspace",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        annotations(title = "Reload Workspace")
     )]
     async fn reload_workspace(
         &self,
-        params: Parameters<WorkspaceRootInput>,
-    ) -> Result<Json<MutatingToolResult<()>>, ErrorData> {
-        self.state.reload_workspace(params.0.workspace_root).await?;
+        params: Parameters<input::Request<input::Empty>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (root, _) = params.0.split()?;
+        self.state.reload_workspace(root).await?;
 
-        Ok(Json(MutatingToolResult {
-            data: (),
-            execution: Default::default(),
-            workspace_edit: None,
-        }))
+        completed(Data { data: () })
     }
 
     #[tool(
-        name = "rebuild_proc_macros",
+        output_schema = output_schema::<Data<()>>(),
         description = "Trigger a rebuild of procedural macros for the workspace. Use this after changing proc-macro crate source.",
-        annotations(
-            title = "Rebuild Proc Macros",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        annotations(title = "Rebuild Proc Macros")
     )]
     async fn rebuild_proc_macros(
         &self,
-        params: Parameters<WorkspaceRootInput>,
-    ) -> Result<Json<MutatingToolResult<()>>, ErrorData> {
+        params: Parameters<input::Request<input::Empty>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (root, _) = params.0.split()?;
         self.with_workspace_session_blocking(
-            params.0.workspace_root,
+            root,
             Operation::RebuildProcMacros,
             WorkspaceSession::rebuild_proc_macros,
         )
         .await?;
 
-        Ok(Json(MutatingToolResult {
-            data: (),
-            execution: Default::default(),
-            workspace_edit: None,
-        }))
+        completed(Data { data: () })
     }
 }
 
 impl ServerHandler for RustAnalyzerMcpServer {
     async fn call_tool(
         &self,
-        mut request: CallToolRequestParam,
+        request: CallToolRequestParam,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let cancellation = context.ct.clone();
-        let document_edit = matches!(
-            request.name.as_ref(),
-            "open_document" | "change_document" | "replace_document" | "close_document"
-        );
-        let (requested_root, view) = compact::View::parse(&mut request)?;
+        let id = ToolId::parse(&request.name)
+            .ok_or_else(|| ErrorData::invalid_params("tool not found", None))?;
+        if let Some(args) = &request.arguments {
+            input::validate_fields(&self.tool_router.map[id.name()].attr, args)?;
+        }
         let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                if document_edit {
+                if id.edits_document() {
                     // The blocking callback may already have committed the edit.
                     return Err(ServerError::cancelled(
                         "document operation cancelled, outcome unknown, do not replay",
@@ -983,7 +910,14 @@ impl ServerHandler for RustAnalyzerMcpServer {
                 }
                 Err(ServerError::cancelled("tool call cancelled").into())
             }
-            result = paths::respond(requested_root, view, self.tool_router.call(call)) => result,
+            result = paths::respond(id, self.tool_router.call(call)) => result.map_err(|error| {
+                // rmcp deserialization errors may include the original argument.
+                if error.code == rmcp::model::ErrorCode::INVALID_PARAMS && error.data.is_none() {
+                    ServerError::invalid_input("arguments do not match the tool input schema").into()
+                } else {
+                    error
+                }
+            }),
         }
     }
 

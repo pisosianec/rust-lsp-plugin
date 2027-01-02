@@ -18,6 +18,35 @@ pub(super) enum Mode {
     Extended,
 }
 
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Matches<T> {
+    #[serde(flatten)]
+    locations: Paged<Vec<T>>,
+    #[serde(flatten)]
+    coverage: Coverage,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Coverage {
+    mode: Mode,
+    fast_count: usize,
+    potentially_incomplete: bool,
+    limitations: BTreeSet<&'static str>,
+    files_examined: usize,
+    candidates_checked: usize,
+}
+
+impl Compact for Matches<DocumentLocation> {
+    type Output = Matches<String>;
+
+    fn compact(self, view: &View) -> Self::Output {
+        Matches {
+            locations: self.locations.compact(view),
+            coverage: self.coverage,
+        }
+    }
+}
+
 fn unique(mut locations: Vec<DocumentLocation>) -> Vec<DocumentLocation> {
     locations.sort_unstable_by(|a, b| location_key(a).cmp(&location_key(b)));
     locations.dedup();
@@ -40,7 +69,7 @@ pub(super) fn find(
     position: Position,
     mode: Mode,
     page: Page,
-) -> ResultOf<Value> {
+) -> ResultOf<Matches<DocumentLocation>> {
     require(s, "implementationProvider")?;
     let mut locations = standard(s, path, position)?;
     let fast_count = locations.len();
@@ -57,11 +86,17 @@ pub(super) fn find(
         }
     }
     let (data, page) = page.items(locations)?;
-    Ok(json!({
-        "data": data, "page": page, "mode": mode, "fast_count": fast_count,
-        "potentially_incomplete": true, "limitations": scan.limitations,
-        "files_examined": scan.files, "candidates_checked": scan.checked,
-    }))
+    Ok(Matches {
+        locations: Paged::new(data, page),
+        coverage: Coverage {
+            mode,
+            fast_count,
+            potentially_incomplete: true,
+            limitations: scan.limitations,
+            files_examined: scan.files,
+            candidates_checked: scan.checked,
+        },
+    })
 }
 
 #[derive(Default)]
@@ -403,6 +438,7 @@ impl Node<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn node(kind: &str, col: u32, children: Vec<Value>) -> Value {
         json!({

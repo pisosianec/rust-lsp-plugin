@@ -323,6 +323,36 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     assert_eq!(result["execution"]["progress_phase"], "completed");
     assert_eq!(result["page"]["truncated"], false);
 
+    for (id, detail) in [(26, "compact"), (27, "full")] {
+        let reply = call_tool(
+            &mut stdin,
+            &mut stdout,
+            id,
+            "batch",
+            json!({"workspace_root":workspace_root,"detail":detail,"items":[
+                {"method":"definitions","loc":"src/lib.rs>5:4"},
+                {"method":"hover","document_path":"src/lib.rs","position":"1:3"}
+            ]}),
+        )?;
+        let result = &reply["structuredContent"];
+        let text: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(text, *result);
+        let items = result["data"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["data"]["contents"]["kind"], "markdown");
+        assert!(items.iter().all(|item| item.get("execution").is_none()));
+        if detail == "full" {
+            assert_eq!(
+                items[0]["data"][0],
+                json!({"document_path":"src/lib.rs","range":"1:3-1:9"})
+            );
+            assert_eq!(result["execution"]["progress_phase"], "completed");
+        } else {
+            assert_eq!(items[0]["data"][0], definition);
+            assert!(result.get("execution").is_none());
+        }
+    }
+
     drop(stdin);
     wait_for_exit(&mut child, Duration::from_secs(2))?;
     remove_temp_workspace(&workspace_root);

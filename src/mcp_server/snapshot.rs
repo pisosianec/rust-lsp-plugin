@@ -54,14 +54,6 @@ impl<'a> Snapshot<'a> {
         })
     }
 
-    pub(super) fn source(&self) -> &'static str {
-        if self.version.is_some() {
-            "buffer"
-        } else {
-            "saved"
-        }
-    }
-
     pub(super) fn check_unchanged(&self) -> QueryResult<()> {
         if self.version.is_none() && read_saved(&self.path)? != self.text {
             return Err(not_ready("saved file changed during the request"));

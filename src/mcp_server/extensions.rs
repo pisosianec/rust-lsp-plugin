@@ -6,18 +6,13 @@ mod references;
 use super::query::*;
 use super::*;
 use crate::lsp_client::ExpandedMacro;
+use crate::lsp_client::rust_analyzer::RunnableKind;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
-#[derive(Deserialize, JsonSchema)]
-struct PositionPage {
-    #[serde(flatten)]
-    target: DocumentPositionInput,
-    #[serde(flatten)]
-    page: Page,
-}
+type PositionPage = input::PagedInput<input::Point>;
 
 #[derive(Deserialize, JsonSchema)]
 struct MacroInput {
@@ -39,7 +34,7 @@ struct ReferencesInput {
 #[derive(Deserialize, JsonSchema)]
 struct StatusInput {
     #[serde(flatten)]
-    target: AnalyzerStatusInput,
+    target: input::OptionalFile,
     /// Include complete configuration, environment and dependency details.
     #[serde(default)]
     full: bool,
@@ -49,7 +44,6 @@ struct StatusInput {
 
 #[derive(Deserialize, JsonSchema)]
 struct GraphInput {
-    workspace_root: PathBuf,
     /// Include crates outside the workspace.
     #[serde(default)]
     full: bool,
@@ -67,40 +61,108 @@ enum GraphFormat {
     Dot,
 }
 
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum CrateGraph {
+    Crates(Vec<graph::Crate>),
+    Dot(String),
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Ir {
+    text: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Expansion {
+    name: String,
+    expansion: String,
+    total_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_lines: Option<usize>,
+}
+
+same_view!(Option<Expansion>, CrateGraph, Ir, AnalyzerStatusSummary);
+
+#[derive(Serialize, JsonSchema)]
+struct RelatedTests<T> {
+    #[serde(flatten)]
+    tests: Paged<Vec<T>>,
+    incomplete: bool,
+}
+
+// Never expose runnable commands, arguments, working directories or environments.
+#[derive(Serialize, JsonSchema)]
+struct TestSummary {
+    label: String,
+    kind: RunnableKind,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct RelatedTest {
+    #[serde(flatten)]
+    summary: TestSummary,
+    location: Option<DocumentLocation>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct CompactTest {
+    #[serde(flatten)]
+    summary: TestSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loc: Option<String>,
+}
+
+impl Compact for RelatedTests<RelatedTest> {
+    type Output = RelatedTests<CompactTest>;
+
+    fn compact(self, view: &View) -> Self::Output {
+        RelatedTests {
+            tests: self.tests.map_compact(|tests| {
+                tests
+                    .into_iter()
+                    .map(|test| CompactTest {
+                        summary: test.summary,
+                        loc: test.location.map(|location| view.loc(&location)),
+                    })
+                    .collect()
+            }),
+            incomplete: self.incomplete,
+        }
+    }
+}
+
 #[tool_router(router = extensions_router, vis = "pub(super)")]
 impl RustAnalyzerMcpServer {
-    async fn query_position<F>(
+    async fn query_position<T, F>(
         &self,
-        op: &'static str,
+        workspace_root: PathBuf,
+        op: ToolId,
         at: PositionPage,
         f: F,
     ) -> Result<CallToolResult, ErrorData>
     where
-        F: FnOnce(&WorkspaceSession, &Path, Position, Page) -> Result<Value, WorkspaceSessionError>
+        T: Compact + Send + 'static,
+        F: FnOnce(&WorkspaceSession, &Path, Position, Page) -> Result<T, WorkspaceSessionError>
             + Send
             + 'static,
     {
-        let path = checked_document_path(at.target.document_path)?;
-        let position = to_lsp_position(at.target.position);
-        self.query(at.target.workspace_root, op, move |session| {
-            f(session, &path, position, at.page)
+        let (path, position) = at.target.resolve(&workspace_root)?;
+        self.query(workspace_root, op, move |session| {
+            f(session, &path, to_lsp_position(position), at.page)
         })
         .await
     }
 
     #[tool(
         description = "Expand a macro at its call site or search its expansion. Page by UTF-8 bytes.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<Option<Expansion>>>()
     )]
     async fn expand_macro(
         &self,
-        Parameters(input): Parameters<MacroInput>,
+        params: Parameters<input::Request<MacroInput>>,
     ) -> Result<CallToolResult, ErrorData> {
+        let (workspace_root, input) = params.0.split()?;
         if input
             .search
             .as_ref()
@@ -108,75 +170,88 @@ impl RustAnalyzerMcpServer {
         {
             return Err(ServerError::invalid_input("search must be a nonempty single line").into());
         }
-        self.query_position("expand_macro", input.at, move |s, path, pos, page| {
-            extension(s, "expandMacro")?;
-            let Some(expanded) = s.expand_macro(path, pos)? else {
-                return Ok(json!({"data": null}));
-            };
-            expansion_page(expanded, input.search.as_deref(), page)
-        })
+        self.query_position(
+            workspace_root,
+            ToolId::ExpandMacro,
+            input.at,
+            move |s, path, pos, page| {
+                extension(s, "expandMacro")?;
+                let Some(expanded) = s.expand_macro(path, pos)? else {
+                    return Ok(Paged {
+                        data: None,
+                        page: None,
+                    });
+                };
+                expansion_page(expanded, input.search.as_deref(), page)
+            },
+        )
         .await
     }
 
     #[tool(
         description = "Find focused tests for a changed Rust symbol before choosing filters. Static candidates only. Also check indirect and generated coverage. Runs no tests.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<RelatedTests<RelatedTest>>()
     )]
     async fn related_tests(
         &self,
-        Parameters(input): Parameters<PositionPage>,
+        params: Parameters<input::Request<PositionPage>>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.query_position("related_tests", input, |s, path, pos, page| {
-            extension(s, "relatedTests")?;
-            let tests = s
-                .related_tests(path, pos)?
-                .into_iter()
-                .map(|test| {
-                    let runnable = test.runnable;
-                    // Never expose commands, arguments, working directories or environments.
-                    let location = runnable.location.map(|link| DocumentLocation {
-                        document_path: uri_to_path(&link.target_uri),
-                        range: normalize_range(link.target_selection_range),
-                    });
-                    json!({"label":runnable.label, "kind":runnable.kind, "location":location})
+        let (workspace_root, input) = params.0.split()?;
+        self.query_position(
+            workspace_root,
+            ToolId::RelatedTests,
+            input,
+            |s, path, pos, page| {
+                extension(s, "relatedTests")?;
+                let tests = s
+                    .related_tests(path, pos)?
+                    .into_iter()
+                    .map(|test| {
+                        let runnable = test.runnable;
+                        let location = runnable.location.map(|link| DocumentLocation {
+                            document_path: uri_to_path(&link.target_uri),
+                            range: normalize_range(link.target_selection_range),
+                        });
+                        RelatedTest {
+                            summary: TestSummary {
+                                label: runnable.label,
+                                kind: runnable.kind,
+                            },
+                            location,
+                        }
+                    })
+                    .collect();
+                let (tests, page) = page.items(tests)?;
+                Ok(RelatedTests {
+                    tests: Paged::new(tests, page),
+                    incomplete: true,
                 })
-                .collect();
-            let (tests, page) = page.items(tests)?;
-            Ok(json!({"data":tests, "page":page, "incomplete":true}))
-        })
+            },
+        )
         .await
     }
 
     #[tool(
         description = "Read crate dependencies by ID, or request DOT. Page by crates or UTF-8 bytes for DOT.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<CrateGraph>>()
     )]
     async fn view_crate_graph(
         &self,
-        Parameters(input): Parameters<GraphInput>,
+        params: Parameters<input::Request<GraphInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.query(input.workspace_root, "view_crate_graph", move |s| {
+        let (workspace_root, input) = params.0.split()?;
+        self.query(workspace_root, ToolId::ViewCrateGraph, move |s| {
             extension(s, "viewCrateGraph")?;
             let dot: String =
                 s.typed_request("rust-analyzer/viewCrateGraph", json!({"full":input.full}))?;
             match input.format {
                 GraphFormat::Compact => {
                     let (crates, page) = input.page.items(graph::parse(&dot)?)?;
-                    Ok(json!({"data":{"crates":crates}, "page":page}))
+                    Ok(Paged::new(CrateGraph::Crates(crates), page))
                 }
                 GraphFormat::Dot => {
                     let (dot, page) = input.page.text(&dot)?;
-                    Ok(json!({"data":{"dot":dot}, "page":page}))
+                    Ok(Paged::new(CrateGraph::Dot(dot.to_owned()), page))
                 }
             }
         })
@@ -185,88 +260,81 @@ impl RustAnalyzerMcpServer {
 
     #[tool(
         description = "Read rust-analyzer HIR at a position. Page by UTF-8 bytes.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<Ir>>()
     )]
     async fn view_hir(
         &self,
-        Parameters(input): Parameters<PositionPage>,
+        params: Parameters<input::Request<PositionPage>>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.query_position("view_hir", input, |s, path, pos, page| {
-            extension(s, "viewHir")?;
-            ir_page(s.view_hir(path, pos)?, page)
-        })
+        let (workspace_root, input) = params.0.split()?;
+        self.query_position(
+            workspace_root,
+            ToolId::ViewHir,
+            input,
+            |s, path, pos, page| {
+                extension(s, "viewHir")?;
+                ir_page(s.view_hir(path, pos)?, page)
+            },
+        )
         .await
     }
 
     #[tool(
         description = "Read rust-analyzer MIR at a position. Page by UTF-8 bytes.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<Ir>>()
     )]
     async fn view_mir(
         &self,
-        Parameters(input): Parameters<PositionPage>,
+        params: Parameters<input::Request<PositionPage>>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.query_position("view_mir", input, |s, path, pos, page| {
-            extension(s, "viewMir")?;
-            ir_page(s.view_mir(path, pos)?, page)
-        })
+        let (workspace_root, input) = params.0.split()?;
+        self.query_position(
+            workspace_root,
+            ToolId::ViewMir,
+            input,
+            |s, path, pos, page| {
+                extension(s, "viewMir")?;
+                ir_page(s.view_mir(path, pos)?, page)
+            },
+        )
         .await
     }
 
     #[tool(
         description = "List uses and declaration by file. compact=true adds source excerpts. For callers and callees use call_hierarchy.",
-        output_schema = rmcp::handler::server::tool::cached_schema_for_type::<Paged<Vec<references::Reference>>>(),
-        annotations(
-            title = "References",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<references::References>>(),
+        annotations(title = "References")
     )]
     async fn references(
         &self,
-        Parameters(input): Parameters<ReferencesInput>,
+        params: Parameters<input::Request<ReferencesInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.query_position("references", input.at, move |s, path, pos, page| {
-            require(s, "referencesProvider")?;
-            let locations = s.references(path, pos, true)?.unwrap_or_default();
-            references::render(s, locations, page, input.compact)
-        })
+        let (workspace_root, input) = params.0.split()?;
+        self.query_position(
+            workspace_root,
+            ToolId::References,
+            input.at,
+            move |s, path, pos, page| {
+                require(s, "referencesProvider")?;
+                let locations = s.references(path, pos, true)?.unwrap_or_default();
+                references::render(s, locations, page, input.compact)
+            },
+        )
         .await
     }
 
     #[tool(
         description = "Read workspace or document status. Use full for detailed settings. Page by UTF-8 bytes.",
-        output_schema = rmcp::handler::server::tool::cached_schema_for_type::<Paged<AnalyzerStatusSummary>>(),
-        annotations(
-            title = "Analyzer Status",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<Paged<AnalyzerStatusSummary>>(),
+        annotations(title = "Analyzer Status")
     )]
     async fn analyzer_status(
         &self,
-        Parameters(input): Parameters<StatusInput>,
+        params: Parameters<input::Request<StatusInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = input
-            .target
-            .document_path
-            .map(checked_document_path)
-            .transpose()?;
-        self.query(input.target.workspace_root, "analyzer_status", move |s| {
+        let (workspace_root, input) = params.0.split()?;
+        let path = input.target.optional(&workspace_root)?;
+        self.query(workspace_root, ToolId::AnalyzerStatus, move |s| {
             extension(s, "analyzerStatus")?;
             let mut status = s.analyzer_status(path.as_ref())?;
             if !input.full {
@@ -277,22 +345,32 @@ impl RustAnalyzerMcpServer {
                 page.limit = Some(64 * 1024);
             }
             let (status, page) = page.text(&status)?;
-            Ok(json!({"data":{"status":status}, "page":page}))
+            Ok(Paged::new(
+                AnalyzerStatusSummary {
+                    status: status.to_owned(),
+                },
+                page,
+            ))
         })
         .await
     }
 }
 
-fn ir_page(text: String, page: Page) -> Result<Value, WorkspaceSessionError> {
+fn ir_page(text: String, page: Page) -> Result<Paged<Ir>, WorkspaceSessionError> {
     let (text, page) = page.text(&text)?;
-    Ok(json!({"data":{"text":text}, "page":page}))
+    Ok(Paged::new(
+        Ir {
+            text: text.to_owned(),
+        },
+        page,
+    ))
 }
 
 fn expansion_page(
     expanded: ExpandedMacro,
     search: Option<&str>,
     page: Page,
-) -> Result<Value, WorkspaceSessionError> {
+) -> Result<Paged<Option<Expansion>>, WorkspaceSessionError> {
     let ExpandedMacro { name, expansion } = expanded;
     let total_lines = expansion.lines().count();
     let mut matches = String::new();
@@ -307,11 +385,13 @@ fn expansion_page(
         &expansion
     };
     let (text, page) = page.text(text)?;
-    let mut data = json!({"name":name, "expansion":text, "total_lines":total_lines});
-    if search.is_some() {
-        data["matched_lines"] = json!(matches.lines().count());
-    }
-    Ok(json!({"data":data, "page":page}))
+    let data = Expansion {
+        name,
+        expansion: text.to_owned(),
+        total_lines,
+        matched_lines: search.map(|_| matches.lines().count()),
+    };
+    Ok(Paged::new(Some(data), page))
 }
 
 fn compact_status(status: &str) -> String {
@@ -342,6 +422,35 @@ fn compact_status(status: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_tests_keep_locationless_candidates_in_both_views() {
+        let result = RelatedTests {
+            tests: Paged {
+                data: vec![RelatedTest {
+                    summary: TestSummary {
+                        label: "case".into(),
+                        kind: RunnableKind::Cargo,
+                    },
+                    location: None,
+                }],
+                page: None,
+            },
+            incomplete: true,
+        };
+        assert_eq!(
+            json!(result),
+            json!({
+                "data":[{"label":"case","kind":"cargo","location":null}], "incomplete":true
+            })
+        );
+        assert_eq!(
+            json!(result.compact(&View::default())),
+            json!({
+                "data":[{"label":"case","kind":"cargo"}], "incomplete":true
+            })
+        );
+    }
 
     #[test]
     fn compact_status_keeps_active_settings_and_hides_debug_dumps() {
@@ -398,19 +507,22 @@ Config { ... }"#;
             .unwrap()
         };
         let first = expand(Some("β"), 0, Some(4));
-        assert_eq!(first["data"]["expansion"], "1: ");
-        assert_eq!(first["data"]["total_lines"], 4);
-        assert_eq!(first["data"]["matched_lines"], 2);
-        assert_eq!(first["page"]["next_offset"], 3);
+        let data = first.data.unwrap();
+        assert_eq!(data.expansion, "1: ");
+        assert_eq!(data.total_lines, 4);
+        assert_eq!(data.matched_lines, Some(2));
+        assert_eq!(first.page.unwrap().next_offset, Some(3));
         assert_eq!(
-            expand(Some("β"), 3, None)["data"]["expansion"],
+            expand(Some("β"), 3, None).data.unwrap().expansion,
             "βeta\n3: β\n"
         );
-        assert_eq!(expand(Some("absent"), 0, None)["data"]["matched_lines"], 0);
         assert_eq!(
-            expand(None, 0, None)["data"]["expansion"],
-            "first\r\nβeta\r\nx\r\nβ"
+            expand(Some("absent"), 0, None).data.unwrap().matched_lines,
+            Some(0)
         );
+        let full = expand(None, 0, None).data.unwrap();
+        assert_eq!(full.expansion, "first\r\nβeta\r\nx\r\nβ");
+        assert_eq!(full.matched_lines, None);
     }
 
     #[test]
@@ -428,10 +540,11 @@ Config { ... }"#;
             },
         )
         .unwrap();
-        let text = response["data"]["expansion"].as_str().unwrap();
+        let text = response.data.unwrap().expansion;
+        let page = response.page.unwrap();
         assert_eq!(text.len(), 64 * 1024);
-        assert_eq!(response["page"]["next_offset"], text.len());
-        assert_eq!(response["page"]["total"], 200_000);
-        assert_eq!(response["page"]["truncated"], true);
+        assert_eq!(page.next_offset, Some(text.len()));
+        assert_eq!(page.total, 200_000);
+        assert!(page.truncated);
     }
 }

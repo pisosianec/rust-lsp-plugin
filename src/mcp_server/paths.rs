@@ -2,98 +2,162 @@
 //! registry and edit validation always operate on absolute paths.
 
 use super::*;
-use serde_json::Value;
-use std::cell::OnceCell;
+use input::Detail;
+use serde::Serializer;
+use std::cell::{Cell, OnceCell};
 use std::path::Component;
 
 tokio::task_local! {
-    // Concurrent calls through one connection may target different workspaces.
-    // Record the registry's canonical root inside this call's admission budget.
-    static RESPONSE_ROOT: OnceCell<PathBuf>;
+    // The registry can canonicalize a junction only after admission. Requests on
+    // the same connection may finish out of order and use different roots.
+    static RESPONSE: View;
 }
 
-pub(super) fn record_root(root: &Path) {
-    let _ = RESPONSE_ROOT.try_with(|slot| {
-        slot.get_or_init(|| root.to_owned());
+#[derive(Default)]
+pub(super) struct View {
+    requested: OnceCell<PathBuf>,
+    canonical: OnceCell<PathBuf>,
+    document: OnceCell<PathBuf>,
+    named: Cell<bool>,
+    detail: Cell<Detail>,
+    tool: Option<ToolId>,
+}
+
+impl View {
+    #[cfg(test)]
+    pub(super) fn for_document(path: PathBuf) -> Self {
+        Self {
+            document: OnceCell::from(path),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn named(&self) -> bool {
+        self.named.get()
+    }
+
+    pub(super) fn detail(&self) -> Detail {
+        self.detail.get()
+    }
+
+    pub(super) fn budget(&self) -> usize {
+        self.tool
+            .map_or(query::RESPONSE_BUDGET, ToolId::response_budget)
+    }
+
+    fn relative(&self, path: &Path) -> Option<String> {
+        relative(
+            Roots {
+                canonical: self.canonical.get()?,
+                requested: self.requested.get()?,
+            },
+            path,
+        )
+    }
+
+    pub(super) fn path(&self, path: &Path) -> String {
+        self.relative(path)
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    }
+
+    pub(super) fn is_document(&self, path: &Path) -> bool {
+        self.document
+            .get()
+            .is_some_and(|doc| doc == path || self.path(doc) == self.path(path))
+    }
+
+    pub(super) fn loc(&self, location: &DocumentLocation) -> String {
+        format!(
+            "{}>{}",
+            self.path(&location.document_path),
+            String::from(location.range.clone())
+        )
+    }
+}
+
+pub(super) fn with_view<T>(f: impl FnOnce(&View) -> T) -> T {
+    RESPONSE.with(f)
+}
+
+pub(super) fn begin(root: Option<&Path>, detail: Detail) {
+    let _ = RESPONSE.try_with(|view| {
+        if let Some(root) = root {
+            view.requested.get_or_init(|| identity::root_key(root));
+        }
+        view.detail.set(detail);
     });
 }
 
+pub(super) fn record_root(root: &Path) {
+    let _ = RESPONSE.try_with(|view| {
+        view.canonical.get_or_init(|| root.to_owned());
+    });
+}
+
+pub(super) fn record_document(path: &Path) {
+    let _ = RESPONSE.try_with(|view| {
+        view.document.get_or_init(|| path.to_owned());
+    });
+}
+
+pub(super) fn record_named(named: bool) {
+    let _ = RESPONSE.try_with(|view| view.named.set(named));
+}
+
+// Only fields annotated as paths participate. Paging and fingerprints run
+// on the blocking analyzer thread, outside the response task's scope.
+pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    if let Ok(Some(short)) = RESPONSE.try_with(|view| view.relative(path)) {
+        serializer.serialize_str(&short)
+    } else {
+        serde::Serialize::serialize(path, serializer)
+    }
+}
+
 pub(super) async fn respond(
-    requested: Option<PathBuf>,
-    view: compact::View,
+    tool: ToolId,
     call: impl Future<Output = Result<CallToolResult, ErrorData>>,
 ) -> Result<CallToolResult, ErrorData> {
-    RESPONSE_ROOT
-        .scope(OnceCell::new(), async {
-            let mut result = call.await;
-            RESPONSE_ROOT.with(|slot| {
-                let roots = slot
-                    .get()
-                    .zip(requested.as_deref())
-                    .map(|(canonical, requested)| Roots {
-                        canonical,
-                        requested,
-                    });
-                present_result(roots, &view, &mut result)?;
+    RESPONSE
+        .scope(
+            View {
+                tool: Some(tool),
+                ..Default::default()
+            },
+            async {
+                let mut result = call.await;
+                if let Err(error) = &mut result
+                    && let Some(path) = error
+                        .data
+                        .as_mut()
+                        .and_then(|data| data.get_mut("details"))
+                        .and_then(|details| details.get_mut("document_path"))
+                    && let Some(short) = path
+                        .as_str()
+                        .and_then(|path| with_view(|v| v.relative(Path::new(path))))
+                {
+                    *path = short.into();
+                }
                 result
-            })
-        })
+            },
+        )
         .await
 }
 
-pub(super) fn resolve_request(
-    request: &mut CallToolRequestParam,
-) -> Result<Option<PathBuf>, ServerError> {
-    let Some(args) = &mut request.arguments else {
-        return Ok(None);
-    };
-    let Some(root) = args.get("workspace_root").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let root = PathBuf::from(root);
-    if !root.is_absolute() {
+pub(super) fn resolve(root: &Path, path: PathBuf) -> Result<PathBuf, ServerError> {
+    if path.is_absolute() {
+        return checked_document_path(path);
+    }
+    // Drive-relative and rooted Windows paths depend on process state.
+    if path.as_os_str().is_empty()
+        || path.has_root()
+        || matches!(path.components().next(), Some(Component::Prefix(_)))
+    {
         return Err(ServerError::invalid_input(
-            "workspace root must be an absolute path",
+            "expected a workspace-relative or absolute document path",
         ));
     }
-    resolve(&root, args.get_mut("document_path"))?;
-    if request.name == "diagnostics"
-        && let Some(Value::Array(paths)) = args.get_mut("document_paths")
-    {
-        // Bound the list before expanding the root into each entry.
-        if !(1..=diagnostics::MAX_DOCUMENTS).contains(&paths.len()) {
-            return Err(ServerError::invalid_input("expected 1-32 document paths"));
-        }
-        for path in paths {
-            resolve(&root, Some(path))?;
-        }
-    }
-    if let Some(Value::Array(items)) = args.get_mut("items") {
-        for item in items {
-            resolve(&root, item.get_mut("document_path"))?;
-        }
-    }
-    Ok(Some(identity::root_key(&root)))
-}
-
-fn resolve(root: &Path, field: Option<&mut Value>) -> Result<(), ServerError> {
-    let Some(Value::String(value)) = field else {
-        return Ok(());
-    };
-    let path = Path::new(value);
-    if !path.is_absolute() {
-        // Drive-relative and rooted Windows paths depend on process state.
-        if value.is_empty()
-            || path.has_root()
-            || matches!(path.components().next(), Some(Component::Prefix(_)))
-        {
-            return Err(ServerError::invalid_input(
-                "expected a workspace-relative or absolute document path",
-            ));
-        }
-        *value = root.join(path).to_string_lossy().into_owned();
-    }
-    Ok(())
+    checked_document_path(root.join(path))
 }
 
 #[derive(Clone, Copy)]
@@ -137,75 +201,6 @@ fn relative(roots: Roots<'_>, path: &Path) -> Option<String> {
     })
 }
 
-fn project(root: Roots<'_>, value: &mut Value) -> bool {
-    let mut changed = false;
-    match value {
-        Value::Object(fields) => {
-            for (key, field) in fields {
-                if matches!(
-                    key.as_str(),
-                    "document_path" | "path" | "old_path" | "new_path"
-                ) && let Value::String(path) = field
-                    && let Some(short) = relative(root, Path::new(path))
-                {
-                    *path = short;
-                    changed = true;
-                } else {
-                    changed |= project(root, field);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                changed |= project(root, item);
-            }
-        }
-        _ => {}
-    }
-    changed
-}
-
-fn present_result(
-    root: Option<Roots<'_>>,
-    view: &compact::View,
-    result: &mut Result<CallToolResult, ErrorData>,
-) -> Result<(), ServerError> {
-    match result {
-        Ok(result) => {
-            if let Some(data) = &mut result.structured_content {
-                let changed = root.is_some_and(|root| project(root, data));
-                if !view.full {
-                    let document = view.document.as_deref();
-                    let short = root.and_then(|r| relative(r, Path::new(document?)));
-                    view.render(data, short.as_deref().or(document));
-                } else if !changed {
-                    return Ok(());
-                }
-                // The single JSON text fallback must agree with structuredContent.
-                let text = data.to_string();
-                // A sibling path with many parent components can grow.
-                let budget = if view.tool == "batch" {
-                    384 * 1024
-                } else {
-                    query::RESPONSE_BUDGET
-                };
-                if text.len() > budget {
-                    return Err(ServerError::invalid_input(
-                        "relative paths exceed response budget, request a smaller page or batch",
-                    ));
-                }
-                result.content = vec![rmcp::model::Content::text(text)];
-            }
-        }
-        Err(error) => {
-            if let (Some(root), Some(data)) = (root, &mut error.data) {
-                project(root, data);
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,48 +240,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn diagnostics_resolves_every_input_and_bounds_the_list_before_expanding_it() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let input = |paths: Value| {
-            serde_json::from_value::<CallToolRequestParam>(json!({
-                "name":"diagnostics","arguments":{"workspace_root":root,"document_paths":paths}
-            }))
-            .unwrap()
-        };
-        let mut valid = input(json!(["src/a.rs", root.join("b.rs")]));
-        resolve_request(&mut valid).unwrap();
-        assert_eq!(
-            valid.arguments.unwrap()["document_paths"],
-            json!([root.join("src/a.rs"), root.join("b.rs")])
-        );
-        for paths in [json!([]), json!([""]), json!(vec!["x.rs"; 33])] {
-            assert!(resolve_request(&mut input(paths)).is_err());
-        }
-    }
-
-    #[test]
-    fn paths_round_trip_through_nested_results_and_batch_inputs() {
+    #[tokio::test]
+    async fn typed_paths_round_trip_without_rewriting_editor_text() {
         let base = identity::root_key(Path::new(env!("CARGO_MANIFEST_DIR")));
         let root = base.join("src");
-        let mut result = json!({
-            "data":[{"document_path":root.join("a b/тест.rs")}],
-            "changes":[{"old_path":base.join("tests/a.rs"),"new_path":root.join("b.rs")}],
-            "text":root
-        });
-        assert!(project(direct(&root), &mut result));
-        assert_eq!(result["data"][0]["document_path"], "a b/тест.rs");
-        assert_eq!(result["changes"][0]["old_path"], "../tests/a.rs");
-        assert_eq!(result["changes"][0]["new_path"], "b.rs");
-        assert_eq!(result["text"], json!(root));
-        let mut request: CallToolRequestParam = serde_json::from_value(json!({
-            "name":"batch","arguments":{"workspace_root":root,"items":result["data"]}
-        }))
+        let change = WorkspaceChangeSummary::RenameFile {
+            old_path: base.join("tests/a.rs"),
+            new_path: root.join("a b/тест.rs"),
+        };
+        let result = respond(ToolId::RenameSymbol, async {
+            begin(Some(&root), Detail::Compact);
+            record_root(&root);
+            output::completed(output::RenamePreview {
+                data: RenameSummary {
+                    new_name: root.display().to_string(),
+                },
+                workspace_edit: Some(WorkspaceEditSummary {
+                    changes: vec![change],
+                }),
+            })
+        })
+        .await
         .unwrap();
-        resolve_request(&mut request).unwrap();
+        let body = result.structured_content.unwrap();
+        let change = &body["workspace_edit"]["changes"][0];
+        assert_eq!(change["old_path"], "../tests/a.rs");
+        assert_eq!(change["new_path"], "a b/тест.rs");
+        assert_eq!(body["data"]["new_name"], json!(root));
         assert_eq!(
-            request.arguments.unwrap()["items"][0]["document_path"],
-            json!(root.join("a b/тест.rs"))
+            resolve(&root, change["new_path"].as_str().unwrap().into()).unwrap(),
+            root.join("a b/тест.rs")
         );
     }
 
@@ -306,7 +289,7 @@ mod tests {
         );
         assert_eq!(relative(share, Path::new("//server/other/repo/file")), None);
         for path in [r"C:relative.rs", r"\file.rs"] {
-            assert!(resolve(root, Some(&mut json!(path))).is_err());
+            assert!(resolve(root, path.into()).is_err());
         }
     }
 }

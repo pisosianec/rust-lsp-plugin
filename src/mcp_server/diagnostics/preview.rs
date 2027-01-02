@@ -11,6 +11,33 @@ const MAX_PREVIEW_FILES: usize = 64;
 const MAX_PREVIEW_EDITS: usize = 8192;
 const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
 
+pub(super) type EditPreview<T> = Paged<DocumentResult<Preview<T>>>;
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Ssr {
+    pub parse_only: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Preview<T> {
+    items: Vec<VersionedEdit>,
+    preview_only: bool,
+    preview_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    limitations: Vec<&'static str>,
+    #[serde(flatten)]
+    details: T,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct VersionedEdit {
+    #[serde(serialize_with = "paths::serialize")]
+    document_path: PathBuf,
+    version: Option<i32>,
+    #[serde(flatten)]
+    edit: TextEditSummary,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Edit {
@@ -132,14 +159,15 @@ fn validate(
     Ok(())
 }
 
-pub(super) fn edits(
+pub(super) fn edits<T>(
     s: &WorkspaceSession,
     primary: &Snapshot<'_>,
     edit: Value,
     selections: &[Range],
     page: Page,
     dispatched: SystemTime,
-) -> QueryResult {
+    details: T,
+) -> QueryResult<EditPreview<T>> {
     let mut items = Vec::new();
     let mut has_saved_secondary = false;
     let mut revisions = BTreeMap::new();
@@ -170,10 +198,14 @@ pub(super) fn edits(
         }
         validate(&mut change, doc, selections)?;
         for edit in change.edits {
-            items.push(json!({
-                "document_path":path, "version":doc.version,
-                "range":normalize_range(edit.range), "new_text":edit.new_text
-            }));
+            items.push(VersionedEdit {
+                document_path: path.clone(),
+                version: doc.version,
+                edit: TextEditSummary {
+                    range: normalize_range(edit.range),
+                    new_text: edit.new_text,
+                },
+            });
         }
     }
     for (path, (version, revision)) in &revisions {
@@ -183,22 +215,34 @@ pub(super) fn edits(
         }
     }
     primary.check_unchanged()?;
-    // Compare this ID across pages. It covers the entire normalized preview.
+    // Keep IDs stable across pages and the transition from JSON to typed edits.
+    let normalized = items
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| protocol("invalid preview edit"))?;
     let preview_id = format!(
         "{:016x}",
-        fingerprint((primary.fingerprint(), revisions, &items))
+        fingerprint((primary.fingerprint(), revisions, normalized))
     );
     let (items, page) = page.items(items)?;
-    let mut result = json!({"data":{
-        "version":primary.version, "source":primary.source(), "items":items,
-        "preview_only":true, "preview_id":preview_id
-    }, "page":page});
+    let mut limitations = Vec::new();
     if has_saved_secondary {
-        result["data"]["limitations"] = json!([
-            "Secondary saved files have no LSP version. Text and timestamps were verified after dispatch. Recheck before applying."
-        ]);
+        limitations.push("Secondary saved files have no LSP version. Text and timestamps were verified after dispatch. Recheck before applying.");
     }
-    Ok(result)
+    Ok(Paged::new(
+        DocumentResult {
+            snapshot: SnapshotInfo::from(primary),
+            result: Preview {
+                items,
+                preview_only: true,
+                preview_id,
+                limitations,
+                details,
+            },
+        },
+        page,
+    ))
 }
 
 #[cfg(test)]

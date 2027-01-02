@@ -5,8 +5,8 @@ mod reload;
 
 use super::identity::{LaunchIdentity, root_key};
 use super::{
-    AnalyzerMetrics, CloseDocumentSummary, LOADING_RETRY_TIMEOUT, RELOAD_WORKSPACE, ServerError,
-    WarmupState, WorkspaceSessionConfig, cargo_settings, normalize_workspace_root,
+    AnalyzerMetrics, CloseDocumentSummary, LOADING_RETRY_TIMEOUT, ServerError, ToolId, WarmupState,
+    WorkspaceSessionConfig, cargo_settings, normalize_workspace_root,
 };
 use crate::lsp_client::session::HostShutdown;
 use crate::lsp_client::workspace::{CargoSettings, absolutize_path};
@@ -76,7 +76,6 @@ struct Entry {
 
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-const REBUILD_PROC_MACROS: &str = "rebuild_proc_macros";
 const SAVED_LOAD_INTERVALS: u32 = 3;
 const MAX_BACKGROUND_WARMUPS: usize = 2;
 static WARMUP_SLOTS: tokio::sync::Semaphore =
@@ -291,23 +290,18 @@ pub(super) enum Operation {
     RebuildProcMacros,
     Open,
     Close,
-    Document(&'static str, PathBuf),
-}
-
-impl From<&'static str> for Operation {
-    fn from(name: &'static str) -> Self {
-        Self::Workspace(name)
-    }
+    Document(ToolId, PathBuf),
 }
 
 impl Operation {
     fn name(&self) -> &'static str {
         match self {
-            Self::Reload => RELOAD_WORKSPACE,
-            Self::RebuildProcMacros => REBUILD_PROC_MACROS,
-            Self::Open => "open_document",
-            Self::Close => "close_document",
-            Self::Workspace(name) | Self::Document(name, _) => name,
+            Self::Reload => ToolId::ReloadWorkspace.name(),
+            Self::RebuildProcMacros => ToolId::RebuildProcMacros.name(),
+            Self::Open => ToolId::OpenDocument.name(),
+            Self::Close => ToolId::CloseDocument.name(),
+            Self::Workspace(name) => name,
+            Self::Document(tool, _) => tool.name(),
         }
     }
 
@@ -545,10 +539,10 @@ impl ServerState {
     where
         F: FnOnce(&mut WorkspaceSession) -> Result<T, WorkspaceSessionError>,
     {
-        let request = match operation {
-            "open_document" => Operation::Open,
-            RELOAD_WORKSPACE => Operation::Reload,
-            REBUILD_PROC_MACROS => Operation::RebuildProcMacros,
+        let request = match ToolId::parse(operation) {
+            Some(ToolId::OpenDocument) => Operation::Open,
+            Some(ToolId::ReloadWorkspace) => Operation::Reload,
+            Some(ToolId::RebuildProcMacros) => Operation::RebuildProcMacros,
             _ => Operation::Workspace(operation),
         };
         let reservation = self.reserve(root.as_ref(), self.config()?, Instant::now())?;

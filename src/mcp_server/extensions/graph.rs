@@ -1,9 +1,10 @@
 //! The DOT dialect emitted by rust-analyzer's view_crate_graph.
 
 use super::{BTreeMap, WorkspaceSessionError, protocol};
+use schemars::JsonSchema;
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct Crate {
     id: u32,
     name: String,

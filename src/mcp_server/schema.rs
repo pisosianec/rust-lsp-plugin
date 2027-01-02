@@ -29,9 +29,12 @@ pub enum ToolSemantics {
 impl ToolSemantics {
     /// Builds rmcp tool annotations that match the declared semantics.
     pub fn annotations(self, title: impl Into<String>) -> ToolAnnotations {
-        let title = title.into();
+        self.hints(ToolAnnotations::with_title(title))
+    }
+
+    pub(super) fn hints(self, annotations: ToolAnnotations) -> ToolAnnotations {
         match self {
-            Self::ReadOnly => ToolAnnotations::with_title(title)
+            Self::ReadOnly => annotations
                 .read_only(true)
                 .destructive(false)
                 .idempotent(true)
@@ -39,7 +42,7 @@ impl ToolSemantics {
             Self::Mutating {
                 destructive,
                 idempotent,
-            } => ToolAnnotations::with_title(title)
+            } => annotations
                 .read_only(false)
                 .destructive(destructive)
                 .idempotent(idempotent)
@@ -98,7 +101,7 @@ enum PositionInput {
 }
 
 impl TextPosition {
-    fn parse(text: &str) -> Result<Self, &'static str> {
+    pub(super) fn parse(text: &str) -> Result<Self, &'static str> {
         let invalid = "expected a zero-based line:byte";
         let (line, column) = text.split_once(':').ok_or(invalid)?;
         let number = |value: &str| {
@@ -181,7 +184,7 @@ enum RangeInput {
 }
 
 impl TextRange {
-    fn parse(text: &str) -> Result<Self, &'static str> {
+    pub(super) fn parse(text: &str) -> Result<Self, &'static str> {
         let (start, end) = text.split_once('-').ok_or("expected line:byte-line:byte")?;
         Self::checked(TextPosition::parse(start)?, TextPosition::parse(end)?)
     }
@@ -251,6 +254,7 @@ pub struct RenameSymbolInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DocumentLocation {
     /// Workspace-relative when the document shares the root volume.
+    #[serde(serialize_with = "super::paths::serialize")]
     pub document_path: PathBuf,
     /// Range inside the target document.
     #[schemars(with = "String")]
@@ -403,6 +407,7 @@ pub enum WorkspaceChangeSummary {
     /// File text edits for an existing document.
     TextEdits {
         /// Workspace-relative when the document shares the root volume.
+        #[serde(serialize_with = "super::paths::serialize")]
         document_path: PathBuf,
         /// Text edits that should be applied to the document.
         edits: Vec<TextEditSummary>,
@@ -410,18 +415,22 @@ pub enum WorkspaceChangeSummary {
     /// File creation requested by the tool.
     CreateFile {
         /// Workspace-relative when the document shares the root volume.
+        #[serde(serialize_with = "super::paths::serialize")]
         path: PathBuf,
     },
     /// File rename requested by the tool.
     RenameFile {
         /// Existing file path.
+        #[serde(serialize_with = "super::paths::serialize")]
         old_path: PathBuf,
         /// Replacement file path.
+        #[serde(serialize_with = "super::paths::serialize")]
         new_path: PathBuf,
     },
     /// File deletion requested by the tool.
     DeleteFile {
         /// Workspace-relative when the document shares the root volume.
+        #[serde(serialize_with = "super::paths::serialize")]
         path: PathBuf,
     },
 }
@@ -487,6 +496,7 @@ pub struct ChangeDocumentInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OpenDocumentSummary {
     /// Workspace-relative when the document shares the root volume.
+    #[serde(serialize_with = "super::paths::serialize")]
     pub document_path: PathBuf,
     /// Version assigned to the opened document.
     pub version: i32,
@@ -496,6 +506,7 @@ pub struct OpenDocumentSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChangeDocumentSummary {
     /// Workspace-relative when the document shares the root volume.
+    #[serde(serialize_with = "super::paths::serialize")]
     pub document_path: PathBuf,
     /// New version of the document after the change.
     pub version: i32,
@@ -516,6 +527,7 @@ pub struct ReplaceDocumentInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CloseDocumentSummary {
     /// Workspace-relative when the document shares the root volume.
+    #[serde(serialize_with = "super::paths::serialize")]
     pub document_path: PathBuf,
     /// True when the document was not open at the time of the call.
     pub already_closed: bool,

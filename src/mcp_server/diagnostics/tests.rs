@@ -83,8 +83,9 @@ fn filtering_keeps_error_count_and_preserves_related_locations() {
     let warnings = pull(Some(Severity::Warning), Some("7"), true);
     assert_eq!(warnings.errors, 2);
     assert_eq!(warnings.items.len(), 1);
-    let detail = &warnings.items[0]["related_information"][0];
-    assert_eq!(warnings.items[0]["range"], "0:0-0:0");
+    let item = json!(warnings.items[0]);
+    let detail = &item["related_information"][0];
+    assert_eq!(item["range"], "0:0-0:0");
     assert_eq!(detail["location"]["range"], "0:0-0:0");
     assert_eq!(detail["location"]["document_path"], "/other.rs");
     assert_eq!(detail["message"], "see here");
@@ -92,19 +93,106 @@ fn filtering_keeps_error_count_and_preserves_related_locations() {
     assert_eq!(pull(None, Some("E0001"), false).items.len(), 1);
     assert!(pull(Some(Severity::Hint), None, true).items.is_empty());
     assert!(
-        pull(None, None, false).items[1]
+        json!(pull(None, None, false).items[1])
             .get("related_information")
             .is_none()
     );
 }
 
 #[test]
+fn compact_reports_preserve_related_paths_and_incomplete_reasons() {
+    let doc = Snapshot {
+        text: "".into(),
+        version: None,
+        path: PathBuf::from("main.rs"),
+        id: lsp_types::TextDocumentIdentifier::new("file:///main.rs".parse().unwrap()),
+    };
+    let diagnostics = report(json!({
+        "kind":"full", "items":[{
+            "message":"check","range":Range::default(),
+            "relatedInformation":[{"message":"related","location":{
+                "uri":"file:///other.rs","range":Range::default()
+            }}]
+        }],
+        "relatedDocuments":{"file:///other.rs":{"kind":"full","items":[
+            {"message":"another","range":Range::default()}
+        ]}}
+    }))
+    .unwrap();
+    let (items, page) = Page::default().items(diagnostics.items).unwrap();
+    let full = Paged::new(
+        Report {
+            snapshot: SnapshotInfo::from(&doc),
+            errors: diagnostics.errors,
+            reliable: false,
+            incomplete_reason: Some("disabled"),
+            items,
+        },
+        page,
+    );
+    let encoded = json!(full);
+    assert_eq!(encoded["data"]["source"], "saved");
+    assert!(encoded["data"]["version"].is_null());
+    assert_eq!(encoded["data"]["items"][0]["document_path"], "main.rs");
+    let full = Executed {
+        result: full,
+        execution: ToolExecutionSummary {
+            cancellation: Some(CancellationSummary {
+                requested: true,
+                reason: None,
+            }),
+            ..Default::default()
+        },
+    };
+    let compact = full.compact(&View::for_document(doc.path));
+    assert_eq!(
+        json!(compact),
+        json!({
+            "execution":{"progress_phase":"completed","cancellation":{"requested":true}},
+            "errors":0, "reliable":false, "incomplete_reason":"disabled",
+            "items":[
+                {"message":"check","range":"0:0-0:0","related_information":[
+                    {"loc":"/other.rs>0:0-0:0","message":"related"}
+                ]},
+                {"document_path":"/other.rs","message":"another","range":"0:0-0:0"}
+            ]
+        })
+    );
+}
+
+#[test]
+fn nested_selectors_keep_the_flat_wire_contract() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let request = json!({
+        "workspace_root":root, "detail":"full", "loc":"main.rs>2:4",
+        "action_id":"preview", "expected_version":2, "limit":1
+    });
+    assert!(serde_json::from_value::<input::Request<ResolveInput>>(request.clone()).is_ok());
+    let resolve = serde_json::from_value::<ResolveInput>(request).unwrap();
+    assert_eq!(resolve.request.target.expected_version, Some(2));
+    assert_eq!(resolve.request.page.limit, Some(1));
+    let (path, range) = resolve.request.target.selection.resolve(root).unwrap();
+    assert_eq!(path, root.join("main.rs"));
+    assert_eq!(String::from(range), "2:4-2:4");
+    let ssr: SsrInput = serde_json::from_value(json!({
+        "loc":"main.rs>2:4-3:5", "query":"x ==>> y", "parse_only":true
+    }))
+    .unwrap();
+    let (_, position) = ssr.target.selection.resolve(root).unwrap();
+    assert_eq!(String::from(position), "2:4");
+    let input: DiagnosticsInput = serde_json::from_value(json!({"loc":"main.rs>1:0"})).unwrap();
+    assert!(input.target.selection.optional(root).is_err());
+}
+
+#[test]
 fn typed_parameters_and_utf8_selections_reject_malformed_input() {
-    let base = json!({"workspace_root":".","document_path":"main.rs"});
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let base = json!({"document_path":"main.rs"});
     let mut input = base.clone();
     input["severity"] = json!("critical");
     assert!(serde_json::from_value::<DiagnosticsInput>(input).is_err());
-    assert!(serde_json::from_value::<ActionsInput>(base.clone()).is_err());
+    let missing = serde_json::from_value::<ActionsInput>(base.clone()).unwrap();
+    assert!(missing.target.selection.resolve(root).is_err());
     let mut input = base;
     input["range"] = json!({"start":"1:0","end":"1:9"});
     assert!(serde_json::from_value::<ResolveInput>(input.clone()).is_err());
@@ -114,6 +202,8 @@ fn typed_parameters_and_utf8_selections_reject_malformed_input() {
     let resolve: ResolveInput = serde_json::from_value(input).unwrap();
     assert_eq!(resolve.request.target.expected_version, Some(0));
     assert_eq!(resolve.request.page.offset, 7);
+    let (_, range) = resolve.request.target.selection.resolve(root).unwrap();
+    assert_eq!(String::from(range), "1:0-1:9");
     for (start, end) in [(0, 0), (4, 0), (0, 2), (1, 4), (0, 5)] {
         let range = Range::new(Position::new(0, start), Position::new(0, end));
         assert!(actions::validate_selections("🦀", &mut [range]).is_err());

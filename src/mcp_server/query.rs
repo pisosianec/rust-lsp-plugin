@@ -1,8 +1,8 @@
 //! Request-scoped helpers shared by the read-only tool routers.
 use super::*;
+pub(super) use super::{output::*, paths::View};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 type Failure = WorkspaceSessionError;
 const DEFAULT_ITEMS: usize = 100;
@@ -84,32 +84,64 @@ pub(super) fn extension(session: &WorkspaceSession, name: &str) -> Result<(), Fa
     Ok(())
 }
 
-/// Schema for legacy read results with optional pagination. Dynamic tool
-/// results use the same serialized metadata as the typed output schema.
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Paged<T> {
-    #[serde(flatten)]
-    result: ReadOnlyToolResult<T>,
+    pub data: T,
     #[serde(skip_serializing_if = "Option::is_none")]
-    page: Option<PageMetadata>,
+    pub page: Option<PageMetadata>,
 }
 
-#[derive(Serialize, JsonSchema)]
-struct PageMetadata {
-    offset: usize,
-    returned: usize,
-    total: usize,
-    truncated: bool,
-    next_offset: Option<usize>,
-    unit: &'static str,
+impl<T> Paged<T> {
+    pub(super) fn new(data: T, page: PageMetadata) -> Self {
+        Self {
+            data,
+            page: Some(page),
+        }
+    }
+
+    pub(super) fn map_compact<U>(self, f: impl FnOnce(T) -> U) -> Paged<U> {
+        Paged {
+            data: f(self.data),
+            page: self.page.filter(|page| page.truncated),
+        }
+    }
+}
+
+impl<T: Compact> Compact for Paged<T> {
+    type Output = Paged<T::Output>;
+
+    // Clients inspect data and page at the root of a paged output schema.
+    // Only the payload shape changes between these two wire representations.
+    fn schema() -> Arc<serde_json::Map<String, serde_json::Value>> {
+        plain_schema::<CompactExecuted<Paged<Views<T, T::Output>>>>()
+    }
+
+    fn compact(self, view: &View) -> Self::Output {
+        self.map_compact(|data| data.compact(view))
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct PageMetadata {
+    pub offset: usize,
+    pub returned: usize,
+    pub total: usize,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+    pub unit: PageUnit,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PageUnit {
+    Items,
+    Bytes,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 pub(super) struct Page {
-    /// Zero-based item index or UTF-8 byte offset.
     #[serde(default)]
     pub(super) offset: usize,
-    /// Items or bytes. Follow page.next_offset to continue.
     pub(super) limit: Option<usize>,
 }
 
@@ -149,34 +181,38 @@ impl<T: Serialize> ItemPage<T> {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<(Vec<T>, Value), Failure> {
+    pub(super) fn finish(self) -> Result<(Vec<T>, PageMetadata), Failure> {
         if self.spec.offset > self.total {
             return Err(invalid("offset exceeds result size or limit is zero"));
         }
         let end = self.spec.offset + self.items.len();
-        Ok((self.items, self.spec.metadata("items", end, self.total)))
+        Ok((
+            self.items,
+            self.spec.metadata(PageUnit::Items, end, self.total),
+        ))
     }
 }
 
 impl Page {
-    pub(super) fn locations<T: Serialize>(
+    pub(super) fn locations(
         self,
         mut values: Vec<DocumentLocation>,
-        wrap: impl Fn(DocumentLocation) -> T,
-    ) -> Result<Value, Failure> {
+    ) -> Result<Paged<Vec<DocumentLocation>>, Failure> {
         // Preserve analyzer ranking for legacy calls. Map iteration order is
         // not stable across requests, so sort before slicing multi-page data.
         if self.offset == 0 && self.limit.is_none() && values.len() <= DEFAULT_ITEMS {
             let (items, _) = self.items(values.iter().collect())?;
             if items.len() == values.len() {
-                return Ok(json!({"data":items}));
+                return Ok(Paged {
+                    data: values,
+                    page: None,
+                });
             }
         }
         values
             .sort_unstable_by(|a, b| navigation::location_key(a).cmp(&navigation::location_key(b)));
         let (data, page) = self.items(values)?;
-        let data: Vec<_> = data.into_iter().map(wrap).collect();
-        Ok(json!({"data":data, "page":page}))
+        Ok(Paged::new(data, page))
     }
 
     fn bounds(self, total: usize, default: usize, max: usize) -> Result<(usize, usize), Failure> {
@@ -190,18 +226,21 @@ impl Page {
         ))
     }
 
-    fn metadata(self, unit: &'static str, end: usize, total: usize) -> Value {
-        json!(PageMetadata {
+    fn metadata(self, unit: PageUnit, end: usize, total: usize) -> PageMetadata {
+        PageMetadata {
             offset: self.offset,
             returned: end - self.offset,
             total,
             truncated: end < total,
             next_offset: (end < total).then_some(end),
             unit,
-        })
+        }
     }
 
-    pub(super) fn items<T: Serialize>(self, values: Vec<T>) -> Result<(Vec<T>, Value), Failure> {
+    pub(super) fn items<T: Serialize>(
+        self,
+        values: Vec<T>,
+    ) -> Result<(Vec<T>, PageMetadata), Failure> {
         let mut page = self.item_page()?;
         page.extend(values)?;
         page.finish()
@@ -219,11 +258,11 @@ impl Page {
         })
     }
 
-    pub(super) fn text(self, text: &str) -> Result<(&str, Value), Failure> {
+    pub(super) fn text(self, text: &str) -> Result<(&str, PageMetadata), Failure> {
         self.text_page(text, 16 * 1024, 64 * 1024, false)
     }
 
-    pub(super) fn source(self, text: &str) -> Result<(&str, Value), Failure> {
+    pub(super) fn source(self, text: &str) -> Result<(&str, PageMetadata), Failure> {
         self.text_page(text, 4096, 8192, true)
     }
 
@@ -233,7 +272,7 @@ impl Page {
         default: usize,
         max: usize,
         prefer_lines: bool,
-    ) -> Result<(&str, Value), Failure> {
+    ) -> Result<(&str, PageMetadata), Failure> {
         let (start, end) = self.bounds(text.len(), default, max)?;
         if !text.is_char_boundary(start) {
             return Err(invalid("offset inside UTF-8 character"));
@@ -249,38 +288,22 @@ impl Page {
         if start == end && start < text.len() {
             return Err(invalid("limit is smaller than the next UTF-8 character"));
         }
-        Ok((&text[start..end], self.metadata("bytes", end, text.len())))
+        Ok((
+            &text[start..end],
+            self.metadata(PageUnit::Bytes, end, text.len()),
+        ))
     }
-}
-
-pub(super) fn response(result: Value) -> Result<CallToolResult, Failure> {
-    let text = result.to_string();
-    if text.len() > RESPONSE_BUDGET {
-        return Err(invalid(
-            "response exceeds 512 KiB, reduce the page or batch size",
-        ));
-    }
-    Ok(CallToolResult {
-        content: vec![rmcp::model::Content::text(text)],
-        structured_content: Some(result),
-        is_error: Some(false),
-        meta: None,
-    })
 }
 
 impl RustAnalyzerMcpServer {
-    pub(super) async fn query(
+    pub(super) async fn query<T: Compact + Send + 'static>(
         &self,
         root: PathBuf,
-        operation: &'static str,
-        f: impl FnOnce(&WorkspaceSession) -> Result<Value, Failure> + Send + 'static,
+        operation: ToolId,
+        f: impl FnOnce(&WorkspaceSession) -> Result<T, Failure> + Send + 'static,
     ) -> Result<CallToolResult, ErrorData> {
-        self.read_workspace(root, operation, move |session| {
-            let mut result = f(session)?;
-            result["execution"] = json!(ToolExecutionSummary::default());
-            response(result)
-        })
-        .await
+        let result = self.read_workspace(root, operation, f).await?;
+        completed(result)
     }
 }
 
@@ -297,13 +320,13 @@ mod tests {
         let s = "xя🦀";
         let (first, meta) = page(0, 2).text(s).unwrap();
         assert_eq!(first, "x");
-        assert_eq!(meta["next_offset"], 1);
+        assert_eq!(meta.next_offset, Some(1));
         assert_eq!(page(1, 6).text(s).unwrap().0, "я🦀");
         assert!(page(2, 4).text(s).is_err());
         assert!(page(3, 3).text(s).is_err());
         assert!(page(0, 0).text(s).is_err());
         assert!(page(usize::MAX, 2).text(s).is_err());
-        assert!(page(s.len(), 1).text(s).unwrap().1["next_offset"].is_null());
+        assert!(page(s.len(), 1).text(s).unwrap().1.next_offset.is_none());
     }
 
     #[test]
@@ -315,7 +338,7 @@ mod tests {
         };
         let (first, meta) = page.source(text).unwrap();
         assert_eq!(first, "a\r\n");
-        assert_eq!(meta["next_offset"], 3);
+        assert_eq!(meta.next_offset, Some(3));
         page.offset = 3;
         assert_eq!(page.source(text).unwrap().0, "🦀");
         page.offset = 4;
@@ -358,16 +381,16 @@ mod tests {
         page.extend(vec![4, 5, 6]).unwrap();
         let (items, meta) = page.finish().unwrap();
         assert_eq!(items, [3, 4]);
-        assert_eq!(meta["next_offset"], 4);
-        assert_eq!(meta["total"], 6);
+        assert_eq!(meta.next_offset, Some(4));
+        assert_eq!(meta.total, 6);
         let mut page = Page::default().item_page().unwrap();
         page.extend(vec!["x".repeat(70_000)]).unwrap();
         page.extend(vec!["y".repeat(70_000)]).unwrap();
         page.extend(vec!["z".to_owned()]).unwrap();
         let (items, meta) = page.finish().unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(meta["total"], 3);
-        assert_eq!(meta["next_offset"], 1);
+        assert_eq!(meta.total, 3);
+        assert_eq!(meta.next_offset, Some(1));
     }
 
     #[test]
@@ -375,7 +398,7 @@ mod tests {
         let page = Page::default();
         let (items, meta) = page.items(vec!["s".repeat(70_000); 3]).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(meta["next_offset"], 1);
+        assert_eq!(meta.next_offset, Some(1));
         assert!(page.items(vec!["s".repeat(ITEM_BUDGET)]).is_err());
         assert_eq!(page.items(vec![0; 505]).unwrap().0.len(), 100);
     }

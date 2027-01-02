@@ -1,13 +1,62 @@
 //! Pull all requested files in one workspace read. Keep only fingerprints
 //! between pulls so the number of files does not multiply the snapshot limit.
 
+use super::findings::CompactFinding;
 use super::*;
 use std::collections::{BTreeMap, HashSet};
 
+#[derive(Serialize, JsonSchema)]
 struct Document {
+    #[serde(rename = "document_path", serialize_with = "paths::serialize")]
     path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<i32>,
+    #[serde(rename = "incomplete_reason", skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct File<T> {
+    #[serde(flatten)]
+    document: Document,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    items: Vec<T>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Batch<T> {
+    checked: usize,
+    errors: usize,
+    reliable: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<File<T>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<PageMetadata>,
+}
+
+impl Compact for Batch<Finding> {
+    type Output = Batch<CompactFinding>;
+
+    fn compact(self, view: &View) -> Self::Output {
+        Batch {
+            checked: self.checked,
+            errors: self.errors,
+            reliable: self.reliable,
+            files: self
+                .files
+                .into_iter()
+                .map(|file| File {
+                    document: file.document,
+                    items: file
+                        .items
+                        .into_iter()
+                        .map(|item| item.compact(view))
+                        .collect(),
+                })
+                .collect(),
+            page: self.page.filter(|page| page.truncated),
+        }
+    }
 }
 
 pub(super) fn check(
@@ -15,7 +64,7 @@ pub(super) fn check(
     paths: Vec<PathBuf>,
     filter: Filter,
     page: Page,
-) -> QueryResult {
+) -> QueryResult<Batch<Finding>> {
     require(session, "diagnosticProvider")?;
     let mut seen = HashSet::new();
     let mut requested = Vec::new();
@@ -64,7 +113,7 @@ pub(super) fn check(
                 .get_or_insert("no stable analysis revision across the batch");
         }
     }
-    compact(documents, errors, items)
+    group(documents, errors, items)
 }
 
 // Keep the original input index even when two paths refer to the same file.
@@ -88,21 +137,21 @@ fn retain_related(report: &mut DocumentDiagnosticReport, seen: &mut HashSet<Path
     }
 }
 
-fn compact(documents: Vec<Document>, errors: usize, page: ItemPage<Value>) -> QueryResult {
-    let mut summary = json!({
-        "checked":documents.len(), "errors":errors,
-        "reliable":documents.iter().all(|doc| doc.reason.is_none())
-    });
+fn group(
+    documents: Vec<Document>,
+    errors: usize,
+    page: ItemPage<Diagnostic>,
+) -> QueryResult<Batch<Finding>> {
+    let checked = documents.len();
+    let reliable = documents.iter().all(|doc| doc.reason.is_none());
     // Page by diagnostic before grouping. A single noisy file can span pages.
     let (items, metadata) = page.finish()?;
-    let mut groups: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
-    for mut item in items {
-        let path = item
-            .as_object_mut()
-            .and_then(|row| row.remove("document_path"))
-            .and_then(|path| path.as_str().map(PathBuf::from))
-            .ok_or_else(|| protocol("missing diagnostic path"))?;
-        groups.entry(path).or_default().push(item);
+    let mut groups: BTreeMap<PathBuf, Vec<Finding>> = BTreeMap::new();
+    for item in items {
+        groups
+            .entry(item.document_path)
+            .or_default()
+            .push(item.finding);
     }
     let mut files = Vec::new();
     for doc in documents {
@@ -110,28 +159,28 @@ fn compact(documents: Vec<Document>, errors: usize, page: ItemPage<Value>) -> Qu
         if items.is_empty() && doc.reason.is_none() {
             continue;
         }
-        let mut file = json!({"document_path":doc.path});
-        if let Some(version) = doc.version {
-            file["version"] = json!(version);
-        }
-        if let Some(reason) = doc.reason {
-            file["incomplete_reason"] = json!(reason);
-        }
-        if !items.is_empty() {
-            file["items"] = Value::Array(items);
-        }
-        files.push(file);
+        files.push(File {
+            document: doc,
+            items,
+        });
     }
     for (path, items) in groups {
-        files.push(json!({"document_path":path, "items":items}));
+        files.push(File {
+            document: Document {
+                path,
+                version: None,
+                reason: None,
+            },
+            items,
+        });
     }
-    if !files.is_empty() {
-        summary["files"] = Value::Array(files);
-    }
-    if metadata["offset"] != 0 || metadata["truncated"] == true {
-        summary["page"] = metadata;
-    }
-    Ok(summary)
+    Ok(Batch {
+        checked,
+        errors,
+        reliable,
+        files,
+        page: (metadata.offset != 0 || metadata.truncated).then_some(metadata),
+    })
 }
 
 #[cfg(test)]
@@ -157,23 +206,26 @@ mod tests {
 
     #[test]
     fn empty_batches_have_only_three_fields_and_incomplete_files_stay_visible() {
-        let clean = compact(
+        let clean = group(
             vec![saved("a.rs"), saved("b.rs")],
             0,
             Page::default().item_page().unwrap(),
         )
         .unwrap();
-        assert_eq!(clean, json!({"checked":2, "errors":0, "reliable":true}));
+        assert_eq!(
+            json!(clean),
+            json!({"checked":2, "errors":0, "reliable":true})
+        );
         let mut doc = saved("b.rs");
         doc.reason = Some("disabled");
-        let incomplete = compact(
+        let incomplete = group(
             vec![saved("a.rs"), doc],
             0,
             Page::default().item_page().unwrap(),
         )
         .unwrap();
         assert_eq!(
-            incomplete,
+            json!(incomplete),
             json!({
                 "checked":2,"errors":0,"reliable":false,
                 "files":[{"document_path":"b.rs","incomplete_reason":"disabled"}]
@@ -206,12 +258,17 @@ mod tests {
         assert_eq!(read(&mut seen).errors, 0);
         let mut page = Page::default().item_page().unwrap();
         page.extend(first.items).unwrap();
-        let result = compact(
+        let result = group(
             vec![saved("clean.rs"), saved("main.rs")],
             first.errors,
             page,
         )
         .unwrap();
+        let full = json!(result);
+        assert_eq!(full["files"][0]["items"][0]["code"], Value::Null);
+        assert!(full["files"][0]["items"][0].get("code").is_some());
+        let result = json!(result.compact(&View::default()));
+        assert!(result["files"][0]["items"][0].get("code").is_none());
         assert_eq!(result["files"].as_array().unwrap().len(), 2);
         assert_eq!(result["files"][0]["document_path"], "main.rs");
         assert_eq!(result["files"][0]["items"][0]["severity"], "warning");

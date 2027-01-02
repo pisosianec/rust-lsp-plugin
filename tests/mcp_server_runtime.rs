@@ -113,6 +113,44 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
     expected.sort_unstable();
     assert_eq!(tool_names, expected);
     for tool in tools {
+        for key in ["inputSchema", "outputSchema"] {
+            let schema = &tool[key];
+            assert_eq!(schema["type"], "object", "{} {key}", tool["name"]);
+            assert_local_refs(schema, schema);
+        }
+        let input = &tool["inputSchema"];
+        assert_eq!(input["additionalProperties"], false);
+        let props = &input["properties"];
+        assert_eq!(props["detail"]["enum"], json!(["compact", "full"]));
+        if props.get("loc").is_some() {
+            assert!(props["loc"].get("default").is_none());
+            if !matches!(
+                tool["name"].as_str(),
+                Some("diagnostics" | "analyzer_status")
+            ) {
+                assert!(
+                    input["anyOf"].is_array(),
+                    "missing path alternatives for {}",
+                    tool["name"]
+                );
+            }
+        }
+        if tool["name"] == "definitions" {
+            assert_eq!(input["oneOf"].as_array().unwrap().len(), 2);
+            let output = &tool["outputSchema"];
+            let views = follow_ref(output, &output["properties"]["data"]);
+            assert_eq!(
+                views["anyOf"][0]["items"]["$ref"],
+                "#/definitions/DocumentLocation"
+            );
+            assert_eq!(views["anyOf"][1]["items"]["type"], "string");
+        }
+        if tool["name"] == "batch" {
+            let item = follow_ref(input, &props["items"]["items"]);
+            assert_eq!(item["additionalProperties"], false);
+            assert_eq!(item["then"]["properties"]["method"]["const"], "hover");
+            assert!(item["properties"].get("detail").is_none());
+        }
         if matches!(
             tool["name"].as_str(),
             Some(
@@ -137,7 +175,6 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
                 json!(["integer", "null"])
             );
         }
-        let props = &tool["inputSchema"]["properties"];
         assert_eq!(props["detail"]["default"], "compact", "{}", tool["name"]);
         if props["document_path"].is_object() {
             assert_eq!(props["loc"]["type"], "string", "{}", tool["name"]);
@@ -176,6 +213,58 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
                     .contains("document_paths")
             );
         }
+    }
+    // Invalid wire input must fail before starting an analyzer or editing a buffer.
+    let root = std::env::current_dir()?;
+    for (name, fields) in [
+        ("open_document", json!({"text":"unused","loc":"lib.rs>1:0"})),
+        (
+            "close_document",
+            json!({"document_path":"a.rs","loc":"b.rs"}),
+        ),
+        (
+            "replace_document",
+            json!({"text":"unused","loc":"a.rs","detail":false}),
+        ),
+        (
+            "diagnostics",
+            json!({"loc":"a.rs","document_paths":["b.rs"]}),
+        ),
+        ("definitions", json!({"loc":null})),
+        ("definitions", json!({"loc":"a.rs>1:0","position":null})),
+        (
+            "definitions",
+            json!({"loc":"a.rs>1:0","document_path":null}),
+        ),
+        ("definitions", json!({"loc":"a.rs>1:0","range":"1:0-2:0"})),
+        (
+            "rename_symbol",
+            json!({"loc":"a.rs>1:0","position":"2:1","new_name":"f"}),
+        ),
+        ("batch", json!({"items":[{"method":"hover","loc":">1:0"}]})),
+        (
+            "batch",
+            json!({"items":[{"method":"hover","loc":"a.rs>1:0","detail":"full"}]}),
+        ),
+        ("analyzer_metrics", json!({"detail":"invalid-detail"})),
+    ] {
+        let mut arguments = fields;
+        if name != "analyzer_metrics" {
+            arguments["workspace_root"] = json!(root);
+        }
+        write_message(
+            &mut stdin,
+            &json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":arguments}
+            }),
+        )?;
+        let reply = read_message(&mut stdout)?.expect("invalid request response");
+        assert_eq!(reply["error"]["code"], -32602, "{name} {reply}");
+        assert_eq!(
+            reply["error"]["data"]["kind"], "invalid_input",
+            "{name} {reply}"
+        );
+        assert!(!reply.to_string().contains("invalid-detail"));
     }
     assert!(
         child.try_wait()?.is_none(),
@@ -292,4 +381,29 @@ fn write_message(stdin: &mut ChildStdin, message: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *stdin, message).map_err(io::Error::other)?;
     stdin.write_all(b"\n")?;
     stdin.flush()
+}
+
+fn follow_ref<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
+    let reference = node["$ref"].as_str().expect("local schema reference");
+    root.pointer(reference.strip_prefix('#').expect("local reference"))
+        .unwrap_or_else(|| panic!("unresolved schema reference {reference}"))
+}
+
+fn assert_local_refs(root: &Value, node: &Value) {
+    match node {
+        Value::Object(fields) => {
+            if fields.contains_key("$ref") {
+                follow_ref(root, node);
+            }
+            for child in fields.values() {
+                assert_local_refs(root, child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                assert_local_refs(root, child);
+            }
+        }
+        _ => {}
+    }
 }

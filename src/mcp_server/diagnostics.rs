@@ -3,12 +3,14 @@
 
 mod actions;
 mod batch;
+mod findings;
 mod preview;
 #[cfg(test)]
 mod tests;
 
 use super::query::*;
 use super::*;
+use findings::{Diagnostic, DiagnosticsOutput, Finding, Message, Related, Report};
 use lsp_types::{
     DiagnosticSeverity, DocumentDiagnosticReport, DocumentDiagnosticReportKind, NumberOrString,
 };
@@ -18,29 +20,48 @@ use serde_json::{Value, json};
 use snapshot::Snapshot;
 use std::time::SystemTime;
 
-type QueryResult<T = Value> = Result<T, WorkspaceSessionError>;
+type QueryResult<T> = Result<T, WorkspaceSessionError>;
 pub(super) const MAX_DOCUMENTS: usize = 32;
 const MAX_SSR_QUERY_BYTES: usize = 16 * 1024;
 const MAX_SSR_SELECTIONS: usize = 256;
 
+#[derive(Serialize, JsonSchema)]
+struct DocumentResult<T, S = SnapshotInfo> {
+    #[serde(flatten)]
+    snapshot: S,
+    #[serde(flatten)]
+    result: T,
+}
+
+impl<T: Serialize + JsonSchema> Compact for DocumentResult<T> {
+    type Output = DocumentResult<T, Option<SnapshotInfo>>;
+
+    fn compact(self, _: &View) -> Self::Output {
+        DocumentResult {
+            snapshot: self.snapshot.compact(),
+            result: self.result,
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
-struct Target {
-    workspace_root: PathBuf,
-    document_path: PathBuf,
+struct Target<T> {
+    #[serde(flatten)]
+    selection: T,
     /// Require this open-buffer version. Omit for saved files.
     expected_version: Option<i32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(extend("oneOf" = [
+    {"required":["document_path"]}, {"required":["loc"]}, {"required":["document_paths"]}
+], "if" = {"required":["document_paths"]}, "then" = {"not":{"required":["expected_version"]}}))]
 struct DiagnosticsInput {
-    /// Absolute Cargo workspace root.
-    workspace_root: PathBuf,
-    /// One file with source and version metadata. Omit when using document_paths.
-    document_path: Option<PathBuf>,
+    #[serde(flatten)]
+    target: Target<input::OptionalFile>,
     /// Prefer one list of 1-32 workspace-relative paths for a compact report.
+    #[schemars(length(min = 1, max = 32))]
     document_paths: Option<Vec<PathBuf>>,
-    /// Require an open-buffer version with document_path only.
-    expected_version: Option<i32>,
     #[serde(flatten)]
     filter: Filter,
     #[serde(flatten)]
@@ -56,15 +77,7 @@ struct Filter {
     related: Option<bool>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-struct ActionsInput {
-    #[serde(flatten)]
-    target: Target,
-    /// Use equal endpoints at the cursor.
-    range: TextRange,
-    #[serde(flatten)]
-    page: Page,
-}
+type ActionsInput = input::PagedInput<Target<input::AtRange>>;
 
 #[derive(Deserialize, JsonSchema)]
 struct ResolveInput {
@@ -77,9 +90,7 @@ struct ResolveInput {
 #[derive(Deserialize, JsonSchema)]
 struct SsrInput {
     #[serde(flatten)]
-    target: Target,
-    /// Resolve paths relative to this position.
-    position: TextPosition,
+    target: Target<input::Point>,
     query: String,
     #[serde(default)]
     parse_only: bool,
@@ -93,26 +104,24 @@ struct SsrInput {
 #[tool_router(router = diagnostics_router, vis = "pub(super)")]
 impl RustAnalyzerMcpServer {
     #[tool(
-        description = "Check changed Rust files together with document_paths (1-32 per workspace). Returns checked, unfiltered errors, reliable and only files with findings or incomplete analysis. Use document_path instead for one versioned report. Excludes Cargo and Clippy.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = plain_schema::<DiagnosticsOutput>(),
+        description = "Check changed Rust files together with document_paths (1-32 per workspace). Returns checked, unfiltered errors, reliable and only files with findings or incomplete analysis. Use document_path instead for one versioned report. Excludes Cargo and Clippy."
     )]
     async fn diagnostics(
         &self,
-        params: Parameters<DiagnosticsInput>,
+        params: Parameters<input::Request<DiagnosticsInput>>,
     ) -> Result<CallToolResult, ErrorData> {
+        let (workspace_root, input) = params.0.split()?;
         let DiagnosticsInput {
-            workspace_root,
-            document_path,
+            target:
+                Target {
+                    selection,
+                    expected_version,
+                },
             document_paths,
-            expected_version,
             filter,
             page,
-        } = params.0;
+        } = input;
         if filter
             .code
             .as_deref()
@@ -120,9 +129,13 @@ impl RustAnalyzerMcpServer {
         {
             return Err(ServerError::invalid_input("diagnostic code cannot be empty").into());
         }
-        let path = match (document_path, document_paths) {
-            (Some(path), None) => checked_document_path(path)?,
+        let path = match (selection.optional(&workspace_root)?, document_paths) {
+            (Some(path), None) => path,
             (None, Some(paths)) => {
+                // Bound the list before expanding the workspace root into each path.
+                if !(1..=MAX_DOCUMENTS).contains(&paths.len()) {
+                    return Err(ServerError::invalid_input("expected 1-32 document paths").into());
+                }
                 if expected_version.is_some() {
                     return Err(ServerError::invalid_input(
                         "expected_version requires document_path",
@@ -131,13 +144,14 @@ impl RustAnalyzerMcpServer {
                 }
                 let paths = paths
                     .into_iter()
-                    .map(checked_document_path)
+                    .map(|path| paths::resolve(&workspace_root, path))
                     .collect::<Result<Vec<_>, _>>()?;
-                return self
-                    .read_workspace(workspace_root, "diagnostics", move |s| {
-                        response(batch::check(s, paths, filter, page)?)
+                let result = self
+                    .read_workspace(workspace_root, ToolId::Diagnostics, move |s| {
+                        batch::check(s, paths, filter, page)
                     })
-                    .await;
+                    .await?;
+                return response_views(result);
             }
             _ => {
                 return Err(ServerError::invalid_input(
@@ -146,77 +160,81 @@ impl RustAnalyzerMcpServer {
                 .into());
             }
         };
-        self.query(workspace_root, "diagnostics", move |s| {
+        self.query(workspace_root, ToolId::Diagnostics, move |s| {
             require(s, "diagnosticProvider")?;
             let doc = Snapshot::capture(s, &path, expected_version)?;
             let (report, reason) = pull(s, &doc)?;
             let diagnostics = filter.collect(report, &path)?;
             doc.check_unchanged()?;
             let (items, page) = page.items(diagnostics.items)?;
-            Ok(json!({"data":{
-                "version":doc.version, "source":doc.source(), "errors":diagnostics.errors,
-                "reliable":reason.is_none(), "incomplete_reason":reason, "items":items
-            }, "page":page}))
+            Ok(Paged::new(
+                Report {
+                    snapshot: SnapshotInfo::from(&doc),
+                    errors: diagnostics.errors,
+                    reliable: reason.is_none(),
+                    incomplete_reason: reason,
+                    items,
+                },
+                page,
+            ))
         })
         .await
     }
 
     #[tool(
-        description = "List Rust assists and quick fixes for a range. Pass action_id and the same range to resolve_code_action for an edit preview.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<actions::ActionList>(),
+        description = "List Rust assists and quick fixes for a range. Pass action_id and the same range to resolve_code_action for an edit preview."
     )]
     async fn code_actions(
         &self,
-        params: Parameters<ActionsInput>,
+        params: Parameters<input::Request<ActionsInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.actions(params.0, None).await
+        let (root, input) = params.0.split()?;
+        self.actions(root, input, ToolId::CodeActions, |_, actions| {
+            actions.list()
+        })
+        .await
     }
 
     #[tool(
-        description = "Preview one code action against the current version. Never executes commands or applies edits.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<preview::EditPreview<actions::Resolved>>(),
+        description = "Preview one code action against the current version. Never executes commands or applies edits."
     )]
     async fn resolve_code_action(
         &self,
-        params: Parameters<ResolveInput>,
+        params: Parameters<input::Request<ResolveInput>>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.actions(params.0.request, Some(params.0.action_id))
-            .await
+        let (root, ResolveInput { request, action_id }) = params.0.split()?;
+        self.actions(
+            root,
+            request,
+            ToolId::ResolveCodeAction,
+            move |s, actions| actions.resolve(s, &action_id),
+        )
+        .await
     }
 
     #[tool(
-        description = "Preview structural search and replace (pattern ==>> replacement). No writes. Without selections the search covers the workspace.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
+        output_schema = output_schema::<preview::EditPreview<preview::Ssr>>(),
+        description = "Preview structural search and replace (pattern ==>> replacement). No writes. Without selections the search covers the workspace."
     )]
-    async fn ssr(&self, params: Parameters<SsrInput>) -> Result<CallToolResult, ErrorData> {
+    async fn ssr(
+        &self,
+        params: Parameters<input::Request<SsrInput>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (root, input) = params.0.split()?;
         let SsrInput {
             target,
-            position,
             query,
             parse_only,
             selections,
             page,
-        } = params.0;
-        let path = checked_document_path(target.document_path)?;
+        } = input;
+        let (path, position) = target.selection.resolve(&root)?;
         check_ssr_limits(&query, selections.len())?;
         let position = to_lsp_position(position);
         let mut selections: Vec<_> = selections.into_iter().map(to_lsp_range).collect();
-        self.query(target.workspace_root, "ssr", move |s| {
+        self.query(root, ToolId::Ssr, move |s| {
             require(s, "experimental.ssr")?;
             let doc = Snapshot::capture(s, &path, target.expected_version)?;
             byte_offset(&doc.text, position)?;
@@ -225,9 +243,7 @@ impl RustAnalyzerMcpServer {
             let edit = s.request("experimental/ssr", json!({
                 "query":query, "parseOnly":parse_only, "textDocument":doc.id, "position":position, "selections":selections
             }))?;
-            let mut result = preview::edits(s, &doc, edit, &selections, page, dispatched)?;
-            result["data"]["parse_only"] = json!(parse_only);
-            Ok(result)
+            preview::edits(s, &doc, edit, &selections, page, dispatched, preview::Ssr { parse_only })
         }).await
     }
 }
@@ -311,7 +327,7 @@ impl Severity {
 
 struct Diagnostics {
     errors: usize,
-    items: Vec<Value>,
+    items: Vec<Diagnostic>,
 }
 
 fn pull(
@@ -380,22 +396,27 @@ fn collect(
             if severity.is_some() && level != severity || code.is_some() && id.as_deref() != code {
                 continue;
             }
-            let mut item = json!({
-                "document_path":document_path, "range":normalize_range(message.range), "message":message.message,
-                "severity":level, "code":id, "source":message.source
+            let related_information = message.related_information.filter(|_| related).map(|info| {
+                info.into_iter()
+                    .map(|entry| Related {
+                        location: normalize_location(entry.location),
+                        message: entry.message,
+                    })
+                    .collect()
             });
-            if related && let Some(info) = message.related_information {
-                item["related_information"] = Value::Array(
-                    info.into_iter()
-                        .map(|info| {
-                            json!({
-                                "location":normalize_location(info.location), "message":info.message
-                            })
-                        })
-                        .collect(),
-                );
-            }
-            items.push(item);
+            items.push(Diagnostic {
+                document_path: document_path.clone(),
+                finding: Finding {
+                    message: Message {
+                        range: normalize_range(message.range),
+                        message: message.message,
+                    },
+                    severity: level,
+                    code: id,
+                    source: message.source,
+                    related_information,
+                },
+            });
         }
     }
     Ok(Diagnostics { errors, items })
