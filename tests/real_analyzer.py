@@ -286,7 +286,7 @@ def rejected(action, *kinds):
         action()
     except ValueError as exc:
         assert exc.args[0]["data"]["kind"] in kinds, exc
-        return
+        return exc.args[0]["data"]["details"]
     raise AssertionError("expected an MCP error")
 
 
@@ -302,6 +302,8 @@ def check_macro_search(c, source):
     body = c.call("read_symbol", loc=match["loc"])["data"]["text"]
     assert "macro_rules!" in body
     assert c.call("read_symbol", loc="src/lib.rs", symbol="string_enum!")["data"]["text"] == body
+    choices = rejected(lambda: c.call("read_symbol", loc="src/lib.rs", symbol="string_enum"), "invalid_input")
+    assert {s["kind"] for s in choices["candidates"]} == {"mod", "macro"}, choices
     rejected(lambda: c.call("read_symbol", loc="src/lib.rs", symbol="parse_enum!"), "invalid_input")
     assert match["loc"] in c.call("definitions", **point(source, "string_enum!()", "string_enum"))["data"]
     exact, = c.call("workspace_symbols", query="string_enum", kind="macro", detail="full")["data"]
@@ -430,6 +432,15 @@ def fixture(binary, root):
         assert short == dict(name="more", kind="fn", at=location["range"].split("-")[0])
         assert c.call("read_symbol", position=short["at"], loc="src/extra.rs") == read
         lookup = dict(document_path="src/extra.rs", symbol="more")
+        signature = c.call("read_symbol", mode="signature", **lookup)
+        assert signature["data"]["text"] == documented.split(" { super::")[0]
+        assert signature["data"]["range"] == read["data"]["range"]
+        assert "page" not in signature
+        first = c.call("read_symbol", mode="signature", limit=40, **lookup)
+        next_args = dict(offset=first["page"]["next_offset"], revision=first["data"]["revision"])
+        last = c.call("read_symbol", mode="signature", detail="full", **lookup, **next_args)
+        assert first["data"]["text"] + last["data"]["text"] == signature["data"]["text"]
+        rejected(lambda: c.call("read_symbol", **lookup, **next_args), "invalid_input")
         first_page = c.call("read_symbol", limit=40, **lookup)
         assert first_page["data"]["text"] == documented.splitlines(keepends=True)[0], first_page
         continuation = dict(offset=first_page["page"]["next_offset"], revision=first_page["data"]["revision"])
@@ -440,7 +451,24 @@ def fixture(binary, root):
         verbose = c.call("read_symbol", detail="full", **lookup, **continuation)
         assert verbose["data"]["document_path"] == "src/extra.rs" and not verbose["page"]["truncated"]
         assert c.call("read_symbol", **middle)["data"]["text"].startswith("pub fn middle")
-        rejected(lambda: c.call("read_symbol", symbol="Provider", **doc), "invalid_input")
+        choices = rejected(lambda: c.call("read_symbol", symbol="Provider", **doc), "invalid_input")
+        assert choices["total"] == 2 and not choices["truncated"], choices
+        for candidate in choices["candidates"]:
+            assert candidate["loc"].startswith("src/lib.rs>")
+            assert "trait Provider" in c.call("read_symbol", loc=candidate["loc"])["data"]["text"]
+        selection = dict(name="Provid", kind=["interface", "fn"], **doc)
+        rows = c.call("document_symbols", limit=1, **selection)
+        assert rows["page"]["next_offset"] == 1 and rows["page"]["total"] == 2, rows
+        second = c.call("document_symbols", offset=1, limit=1, **selection)
+        assert "page" not in second and second["data"][0]["parent"] == "other", second
+        assert c.call("document_symbols", max_depth=0, **selection)["data"] == rows["data"]
+        nested = c.call("document_symbols", depth=1, detail="full", **selection)
+        assert nested["page"]["total"] == 1 and nested["data"][0]["name"] == "Provider"
+        assert not c.call("document_symbols", name="string_enum", kind="function", **doc)["data"]
+        assert c.call("document_symbols", kind="macro", name="string", **doc)["data"][0]["kind"] == "macro"
+        rejected(lambda: c.call("document_symbols", kind=[], **doc), "invalid_input")
+        rejected(lambda: c.call("document_symbols", kind="bogus", **doc), "invalid_input")
+        rejected(lambda: c.call("document_symbols", depth=2, max_depth=1, **doc), "invalid_input")
         assert c.call("read_symbol", symbol="Provider", **provider)["data"]["text"].startswith("pub trait Provider")
         overlay = dict(document_path="src/extra.rs")
         changed = documented.replace("café", "changed") + "\nmacro_rules! overlay_enum { () => {} }\n"

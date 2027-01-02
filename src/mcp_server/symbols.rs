@@ -24,6 +24,136 @@ pub(super) enum Filter {
     Macro,
 }
 
+// Keep the accepted outline filters and the analyzer's wire names in sync.
+macro_rules! symbol_kinds {
+    ($($variant:ident => $lsp:ident, $name:literal $(, $alias:ident => $short:literal)?;)+) => {
+        #[derive(Deserialize, JsonSchema)]
+        enum Kind {
+            $(
+                #[serde(rename = $name)] $variant,
+                $(#[serde(rename = $short)] $alias,)?
+            )+
+            #[serde(rename = "macro")]
+            Macro,
+        }
+
+        impl Kind {
+            fn name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant $(| Self::$alias)? => $name,)+
+                    Self::Macro => "macro",
+                }
+            }
+        }
+
+        pub(super) fn compact_kind(kind: String) -> String {
+            match kind.as_str() {
+                $($($name => $short.into(),)?)+
+                _ => kind,
+            }
+        }
+
+        pub(super) fn symbol_kind_name(kind: SymbolKind) -> String {
+            match kind {
+                $(SymbolKind::$lsp => $name.to_owned(),)+
+                _ => serde_json::to_value(kind)
+                    .ok()
+                    .and_then(|value| value.as_i64().map(|raw| format!("unknown_{raw}")))
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            }
+        }
+    };
+}
+
+symbol_kinds! {
+    File => FILE, "file";
+    Module => MODULE, "module", Mod => "mod";
+    Namespace => NAMESPACE, "namespace";
+    Package => PACKAGE, "package";
+    Class => CLASS, "class";
+    Method => METHOD, "method";
+    Property => PROPERTY, "property";
+    Field => FIELD, "field";
+    Constructor => CONSTRUCTOR, "constructor";
+    Enum => ENUM, "enum";
+    Interface => INTERFACE, "interface";
+    Function => FUNCTION, "function", Fn => "fn";
+    Variable => VARIABLE, "variable", Var => "var";
+    Constant => CONSTANT, "constant", Const => "const";
+    String => STRING, "string";
+    Number => NUMBER, "number";
+    Boolean => BOOLEAN, "boolean";
+    Array => ARRAY, "array";
+    Object => OBJECT, "object";
+    Key => KEY, "key";
+    Null => NULL, "null";
+    EnumMember => ENUM_MEMBER, "enum_member";
+    Struct => STRUCT, "struct";
+    Event => EVENT, "event";
+    Operator => OPERATOR, "operator";
+    TypeParameter => TYPE_PARAMETER, "type_parameter";
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum Kinds {
+    One(Kind),
+    Any(Vec<Kind>),
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+pub(super) struct OutlineFilter {
+    /// Case-sensitive literal substring.
+    name: Option<String>,
+    /// Accepts both compact and full kinds, e.g. ["fn","method"].
+    kind: Option<Kinds>,
+    /// Exact nesting level.
+    depth: Option<usize>,
+    /// Inclusive nesting limit.
+    max_depth: Option<usize>,
+}
+
+impl OutlineFilter {
+    fn kinds(&self) -> ResultOf<&[Kind]> {
+        match &self.kind {
+            None => Ok(&[]),
+            Some(Kinds::One(kind)) => Ok(std::slice::from_ref(kind)),
+            Some(Kinds::Any(kinds)) if !kinds.is_empty() => Ok(kinds),
+            _ => Err(invalid("kind must contain at least one symbol kind")),
+        }
+    }
+
+    fn retain(&self, symbols: &mut Vec<OutlineSymbol>) -> ResultOf<bool> {
+        if let (Some(level), Some(max)) = (self.depth, self.max_depth)
+            && level > max
+        {
+            return Err(invalid("depth exceeds max_depth"));
+        }
+        let mut incomplete = false;
+        symbols.retain(|entry| {
+            if self
+                .name
+                .as_ref()
+                .is_some_and(|part| !entry.symbol.name.contains(part))
+            {
+                return false;
+            }
+            match entry.depth {
+                Some(level) => {
+                    self.depth.is_none_or(|depth| level == depth)
+                        && self.max_depth.is_none_or(|max| level <= max)
+                }
+                None if self.depth.is_some() || self.max_depth.is_some() => {
+                    incomplete = true;
+                    false
+                }
+                None => true,
+            }
+        });
+        Ok(incomplete)
+    }
+}
+
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Listing<T> {
     #[serde(flatten)]
@@ -104,25 +234,36 @@ pub(super) fn search(
 pub(super) fn outline(
     session: &WorkspaceSession,
     mut symbols: Vec<OutlineSymbol>,
-    kind: Option<Filter>,
+    filter: OutlineFilter,
     page: Page,
 ) -> ResultOf<Listing<Vec<OutlineSymbol>>> {
-    let candidates = window(&mut symbols, kind.is_some(), page)?;
-    let index = MacroIndex::collect(
-        session,
-        candidates.iter().map(|entry| &entry.symbol),
-        Some(candidates),
-    )?;
-    for entry in candidates {
-        index.classify(&mut entry.symbol);
+    let kinds = filter.kinds()?;
+    let mut incomplete = filter.retain(&mut symbols)?;
+    // Rust-analyzer reports macros as functions. Classify them before
+    // applying a kind filter so they cannot occupy a function's page slot.
+    let candidates = window(&mut symbols, !kinds.is_empty(), page)?;
+    let classify = kinds.is_empty()
+        || kinds
+            .iter()
+            .any(|kind| matches!(kind.name(), "function" | "macro"));
+    if classify {
+        let index = MacroIndex::collect(
+            session,
+            candidates.iter().map(|entry| &entry.symbol),
+            Some(candidates),
+        )?;
+        for entry in candidates {
+            index.classify(&mut entry.symbol);
+        }
+        incomplete |= index.incomplete;
     }
-    if kind.is_some() {
-        symbols.retain(|entry| entry.symbol.kind == "macro");
+    if !kinds.is_empty() {
+        symbols.retain(|entry| kinds.iter().any(|kind| kind.name() == entry.symbol.kind));
     }
     let (data, page) = page.items(symbols)?;
     Ok(Listing {
         result: Paged::new(data, page),
-        incomplete: index.incomplete,
+        incomplete,
     })
 }
 
@@ -273,15 +414,17 @@ impl MacroIndex {
     }
 }
 
-pub(super) fn retain_macro(rows: &mut Vec<OutlineSymbol>, text: &str, name: &str) {
+pub(super) fn classify_candidates(rows: &mut [OutlineSymbol], text: &str) {
     let starts = line_starts(text);
-    rows.retain(|entry| {
-        entry.symbol.kind == "function"
-            && entry.symbol.name.trim_start_matches("r#") == name.trim_start_matches("r#")
+    for entry in rows {
+        if entry.symbol.kind == "function"
             && header(text, &starts, entry)
-                .and_then(|prefix| declaration(prefix, name))
+                .and_then(|prefix| declaration(prefix, &entry.symbol.name))
                 .is_some()
-    });
+        {
+            entry.symbol.kind = "macro".into();
+        }
+    }
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -307,17 +450,21 @@ fn header<'a>(text: &'a str, starts: &[usize], entry: &OutlineSymbol) -> Option<
     text.get(start..at)
 }
 
+// Workers survive many requests. With span-locations, proc-macro2 keeps
+// every parsed input on the thread until the spans are invalidated.
+// Finish consuming the previous stream before starting another parse.
+pub(super) fn tokens(text: &str) -> Result<TokenStream, proc_macro2::LexError> {
+    proc_macro2::extra::invalidate_current_thread_spans();
+    text.parse()
+}
+
 fn declaration(header: &str, name: &str) -> Option<Declaration> {
     if !header.contains("macro") {
         return None;
     }
     // Tokenize just the prefix selected by the analyzer. Comments, string
     // literals, attribute arguments and invocation bodies cannot define a macro.
-    let tokens = header
-        .parse::<TokenStream>()
-        .ok()?
-        .into_iter()
-        .collect::<Vec<_>>();
+    let tokens = tokens(header).ok()?.into_iter().collect::<Vec<_>>();
     let mut derive = false;
     match tokens.as_slice() {
         [.., TokenTree::Ident(word), TokenTree::Punct(bang)]
@@ -377,6 +524,28 @@ mod tests {
                 )),
             },
         }
+    }
+
+    #[test]
+    fn unknown_depth_is_incomplete_even_when_filtering_removes_every_row() {
+        let symbol = function("run", 2);
+        let mut rows = vec![OutlineSymbol {
+            range: symbol.location.range.clone(),
+            symbol,
+            detail: None,
+            depth: None,
+        }];
+        let filter: OutlineFilter = serde_json::from_value(serde_json::json!({"depth":0})).unwrap();
+        let incomplete = filter.retain(&mut rows).unwrap();
+        let (data, page) = Page::default().items(rows).unwrap();
+        let result = Listing {
+            result: Paged::new(data, page),
+            incomplete,
+        };
+        assert_eq!(
+            serde_json::json!(result.compact(&View::default())),
+            serde_json::json!({"data":[], "incomplete":true})
+        );
     }
 
     #[test]

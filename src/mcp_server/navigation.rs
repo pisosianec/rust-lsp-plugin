@@ -21,7 +21,8 @@ type ResultOf<T> = Result<T, WorkspaceSessionError>;
 struct OutlineInput {
     #[serde(flatten)]
     file: input::File,
-    kind: Option<symbols::Filter>,
+    #[serde(flatten)]
+    filter: symbols::OutlineFilter,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -44,6 +45,8 @@ struct SourceInput {
     target: input::OptionalPoint,
     /// Exact name. Use name! for a macro or add position to disambiguate.
     symbol: Option<String>,
+    #[serde(default)]
+    mode: source::Mode,
     /// Copy data.revision when continuing a page.
     revision: Option<String>,
     #[serde(flatten)]
@@ -108,7 +111,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Outline a file. Use kind=macro for declarations only. Pass at as position to read_symbol or call_hierarchy. detail=full includes both ranges.",
+        description = "Filter before paging by name substring, kind (one or many), depth or max_depth (root 0). Pass at as position to read_symbol. detail=full includes both ranges.",
         output_schema = output_schema::<symbols::Listing<Vec<OutlineSymbol>>>()
     )]
     async fn document_symbols(
@@ -118,13 +121,13 @@ impl RustAnalyzerMcpServer {
         let (root, input::PagedInput { target, page }) = params.0.split()?;
         let path = target.file.resolve(&root)?;
         self.query(root, ToolId::DocumentSymbols, move |s| {
-            symbols::outline(s, document_symbols(s, &path)?, target.kind, page)
+            symbols::outline(s, document_symbols(s, &path)?, target.filter, page)
         })
         .await
     }
 
     #[tool(
-        description = "Read one Rust declaration with attached comments and attributes by symbol or position. Continue with page.next_offset and data.revision. Limit is in UTF-8 bytes (4096 default, 8192 max).",
+        description = "Read one declaration with comments and attributes. mode=signature omits the body. Prefer loc or at as position. Ambiguous names return candidate locs. Keep mode and revision for page.next_offset (4096 bytes, max 8192).",
         output_schema = output_schema::<Paged<source::Source>>()
     )]
     async fn read_symbol(
@@ -136,23 +139,30 @@ impl RustAnalyzerMcpServer {
             SourceInput {
                 target,
                 symbol,
+                mode,
                 revision,
                 page,
             },
         ) = params.0.split()?;
         let (path, position) = target.optional(&root)?;
         paths::record_named(symbol.is_some());
-        self.query(root, ToolId::ReadSymbol, move |s| {
-            source::read(
-                s,
-                &path,
-                symbol.as_deref(),
-                position.map(to_lsp_position),
-                revision.as_deref(),
-                page,
-            )
-        })
-        .await
+        let result = self
+            .read_workspace(root, ToolId::ReadSymbol, move |s| {
+                source::read(
+                    s,
+                    &path,
+                    symbol.as_deref(),
+                    position.map(to_lsp_position),
+                    mode,
+                    revision.as_deref(),
+                    page,
+                )
+            })
+            .await?;
+        match result {
+            source::Read::Found(page) => completed(page),
+            source::Read::Ambiguous(options) => Err(options.into_error()),
+        }
     }
 
     #[tool(
@@ -211,9 +221,9 @@ pub(super) struct OutlineSymbol {
     pub(super) symbol: SymbolSummary,
     pub(super) range: TextRange,
     #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
+    pub(super) detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    depth: Option<usize>,
+    pub(super) depth: Option<usize>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -263,7 +273,7 @@ impl Compact for Vec<OutlineSymbol> {
                 };
                 OutlineEntry {
                     name: symbol.name,
-                    kind: compact_kind(symbol.kind),
+                    kind: symbols::compact_kind(symbol.kind),
                     target,
                     parent,
                     depth: entry.depth.filter(|depth| *depth > 0),

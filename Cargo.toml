@@ -17,7 +17,7 @@ e2e-test = ["codex-desktop-host/e2e-test"]
 [dependencies]
 lsp-server = "0.7.9"
 lsp-types = "0.97.0"
-proc-macro2 = "1.0"
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
 rmcp = { version = "0.7", features = ["macros", "server", "transport-io"] }
 rmcp-macros = "0.7"
 schemars = "1.0"

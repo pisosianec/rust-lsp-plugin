@@ -137,23 +137,13 @@ pub(super) struct CompactSymbol {
     pub parent: Option<String>,
 }
 
-pub(super) fn compact_kind(kind: String) -> String {
-    match kind.as_str() {
-        "function" => "fn".into(),
-        "module" => "mod".into(),
-        "constant" => "const".into(),
-        "variable" => "var".into(),
-        _ => kind,
-    }
-}
-
 impl Compact for SymbolSummary {
     type Output = CompactSymbol;
 
     fn compact(self, view: &View) -> CompactSymbol {
         CompactSymbol {
             name: self.name,
-            kind: compact_kind(self.kind),
+            kind: symbols::compact_kind(self.kind),
             loc: view.loc(&self.location),
             parent: self.container_name,
         }

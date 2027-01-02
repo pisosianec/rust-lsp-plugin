@@ -219,6 +219,21 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
         assert_eq!(input["additionalProperties"], false);
         let props = &input["properties"];
         assert_eq!(props["detail"]["enum"], json!(["compact", "full"]));
+        if tool["name"] == "document_symbols" {
+            for field in ["name", "kind", "depth", "max_depth"] {
+                assert!(props[field].is_object(), "missing {field}");
+            }
+            let kinds = &input["definitions"]["Kind"]["enum"];
+            for kind in ["function", "fn", "macro", "mod", "const", "var", "method"] {
+                assert!(kinds.as_array().unwrap().contains(&json!(kind)));
+            }
+        }
+        if tool["name"] == "read_symbol" {
+            assert_eq!(
+                follow_ref(input, &props["mode"])["enum"],
+                json!(["body", "signature"])
+            );
+        }
         if props.get("loc").is_some() {
             assert!(props["loc"].get("default").is_none());
             if !matches!(

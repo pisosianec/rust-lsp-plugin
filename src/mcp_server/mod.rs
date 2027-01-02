@@ -51,6 +51,7 @@ use registry::Operation;
 pub use registry::ServerState;
 pub use registry::pressure::signal_pressure;
 pub use schema::*;
+use symbols::symbol_kind_name;
 use tool::ToolId;
 
 /// Fallible result used by the MCP server runtime.
@@ -466,67 +467,6 @@ fn normalize_nested_symbol(symbol: WorkspaceSymbol) -> SymbolSummary {
         kind: symbol_kind_name(symbol.kind),
         container_name: symbol.container_name,
         location,
-    }
-}
-
-fn symbol_kind_name(kind: SymbolKind) -> String {
-    if kind == SymbolKind::FILE {
-        "file".to_owned()
-    } else if kind == SymbolKind::MODULE {
-        "module".to_owned()
-    } else if kind == SymbolKind::NAMESPACE {
-        "namespace".to_owned()
-    } else if kind == SymbolKind::PACKAGE {
-        "package".to_owned()
-    } else if kind == SymbolKind::CLASS {
-        "class".to_owned()
-    } else if kind == SymbolKind::METHOD {
-        "method".to_owned()
-    } else if kind == SymbolKind::PROPERTY {
-        "property".to_owned()
-    } else if kind == SymbolKind::FIELD {
-        "field".to_owned()
-    } else if kind == SymbolKind::CONSTRUCTOR {
-        "constructor".to_owned()
-    } else if kind == SymbolKind::ENUM {
-        "enum".to_owned()
-    } else if kind == SymbolKind::INTERFACE {
-        "interface".to_owned()
-    } else if kind == SymbolKind::FUNCTION {
-        "function".to_owned()
-    } else if kind == SymbolKind::VARIABLE {
-        "variable".to_owned()
-    } else if kind == SymbolKind::CONSTANT {
-        "constant".to_owned()
-    } else if kind == SymbolKind::STRING {
-        "string".to_owned()
-    } else if kind == SymbolKind::NUMBER {
-        "number".to_owned()
-    } else if kind == SymbolKind::BOOLEAN {
-        "boolean".to_owned()
-    } else if kind == SymbolKind::ARRAY {
-        "array".to_owned()
-    } else if kind == SymbolKind::OBJECT {
-        "object".to_owned()
-    } else if kind == SymbolKind::KEY {
-        "key".to_owned()
-    } else if kind == SymbolKind::NULL {
-        "null".to_owned()
-    } else if kind == SymbolKind::ENUM_MEMBER {
-        "enum_member".to_owned()
-    } else if kind == SymbolKind::STRUCT {
-        "struct".to_owned()
-    } else if kind == SymbolKind::EVENT {
-        "event".to_owned()
-    } else if kind == SymbolKind::OPERATOR {
-        "operator".to_owned()
-    } else if kind == SymbolKind::TYPE_PARAMETER {
-        "type_parameter".to_owned()
-    } else {
-        serde_json::to_value(kind)
-            .ok()
-            .and_then(|value| value.as_i64().map(|raw| format!("unknown_{raw}")))
-            .unwrap_or_else(|| "unknown".to_owned())
     }
 }
 

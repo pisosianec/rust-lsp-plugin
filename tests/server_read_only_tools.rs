@@ -365,6 +365,29 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     assert_eq!(last["structuredContent"]["data"]["text"], "    42\n}");
     assert!(last["structuredContent"].get("page").is_none());
     let doc = json!({"workspace_root":workspace_root,"loc":"src/lib.rs"});
+    let mut signature = doc.clone();
+    signature["symbol"] = json!("answer");
+    signature["mode"] = json!("signature");
+    let short = call_tool(&mut stdin, &mut stdout, 31, "read_symbol", signature)?;
+    let short = &short["structuredContent"];
+    assert_eq!(short["data"]["text"], "fn answer() -> u32");
+    assert_ne!(short["data"]["revision"], first["data"]["revision"]);
+    assert_eq!(short["data"]["source"], "buffer");
+    let mut filtered = doc.clone();
+    filtered["kind"] = json!(["fn", "method"]);
+    filtered["max_depth"] = json!(0);
+    filtered["name"] = json!("nsw");
+    let selected = call_tool(
+        &mut stdin,
+        &mut stdout,
+        32,
+        "document_symbols",
+        filtered.clone(),
+    )?;
+    assert_eq!(selected["structuredContent"]["data"][0]["name"], "answer");
+    filtered["name"] = json!("missing");
+    let empty = call_tool(&mut stdin, &mut stdout, 33, "document_symbols", filtered)?;
+    assert_eq!(empty["structuredContent"]["data"], json!([]));
     let outline = call_tool(&mut stdin, &mut stdout, 24, "document_symbols", doc.clone())?;
     assert_eq!(
         outline["structuredContent"],
