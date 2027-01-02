@@ -135,6 +135,13 @@ impl From<TextPosition> for String {
 
 pub(super) fn compact_output(schema: &mut serde_json::Map<String, serde_json::Value>) {
     use serde_json::Value;
+    // rmcp generates OpenAPI nullable flags. JSON Schema validators need
+    // null in the type union for fields such as the final page's cursor.
+    if schema.remove("nullable") == Some(Value::Bool(true))
+        && let Some(kind @ Value::String(_)) = schema.get_mut("type")
+    {
+        *kind = Value::Array(vec![kind.take(), Value::String("null".into())]);
+    }
     schema.retain(|key, value| {
         if matches!(key.as_str(), "description" | "title") && value.is_string() {
             return false;

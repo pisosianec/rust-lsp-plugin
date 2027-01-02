@@ -102,10 +102,15 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
             "position": { "line": 5, "character": 4 }
         }),
     )?;
-    let definition = definitions_result["structuredContent"]["data"][0]["document_path"]
+    let definition = definitions_result["structuredContent"]["data"][0]
         .as_str()
-        .expect("definition path");
-    assert_eq!(definition, "src/lib.rs");
+        .expect("compact location");
+    assert_eq!(definition, "src/lib.rs>1:3-1:9");
+    assert!(
+        definitions_result["structuredContent"]
+            .get("execution")
+            .is_none()
+    );
     let text: Value =
         serde_json::from_str(definitions_result["content"][0]["text"].as_str().unwrap())?;
     assert_eq!(text, definitions_result["structuredContent"]);
@@ -117,16 +122,12 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
         "references",
         json!({
             "workspace_root": workspace_root,
-            "document_path": definition,
-            "position": { "line": 5, "character": 4 }
+            "loc": definition
         }),
     )?;
     assert_eq!(
-        references_result["structuredContent"]["data"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
+        references_result["structuredContent"]["data"],
+        json!({"src/lib.rs":["1:3-1:9","5:4-5:10"]})
     );
 
     let symbols_result = call_tool(
@@ -144,7 +145,7 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
         json!("answer")
     );
     assert_eq!(
-        symbols_result["structuredContent"]["data"][0]["container_name"],
+        symbols_result["structuredContent"]["data"][0]["parent"],
         json!("crate")
     );
 
@@ -207,7 +208,7 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     ] {
         let response = call_tool(&mut stdin, &mut stdout, id, tool, at.clone())?;
         assert_eq!(response["structuredContent"]["data"]["text"], text);
-        assert_eq!(response["structuredContent"]["page"]["unit"], "bytes");
+        assert!(response["structuredContent"].get("page").is_none());
     }
 
     let tests = call_tool(&mut stdin, &mut stdout, 12, "related_tests", at.clone())?;
@@ -259,22 +260,18 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     at["compact"] = json!(true);
     let refs = call_tool(&mut stdin, &mut stdout, 17, "references", at.clone())?;
     let refs = &refs["structuredContent"];
-    assert_eq!(refs["page"]["total"], 2);
-    assert_eq!(refs["data"].as_array().unwrap().len(), 1);
-    let hits = &refs["data"][0]["references"];
+    assert!(refs.get("page").is_none());
+    let hits = &refs["data"]["src/lib.rs"];
     assert_eq!(hits[0]["symbol"], "answer");
-    assert_eq!(hits[1]["position"], "5:4");
+    assert_eq!(hits[1]["at"], "5:4");
     assert_eq!(hits[1]["source"], "answer();");
     at["limit"] = json!(1);
     let first = call_tool(&mut stdin, &mut stdout, 18, "references", at.clone())?;
     assert_eq!(first["structuredContent"]["page"]["next_offset"], 1);
     at["offset"] = json!(1);
     let last = call_tool(&mut stdin, &mut stdout, 19, "references", at)?;
-    assert_eq!(
-        last["structuredContent"]["data"][0]["references"][0],
-        hits[1]
-    );
-    assert_eq!(last["structuredContent"]["page"]["truncated"], false);
+    assert_eq!(last["structuredContent"]["data"]["src/lib.rs"][0], hits[1]);
+    assert!(last["structuredContent"].get("page").is_none());
 
     let full = call_tool(
         &mut stdin,
@@ -303,12 +300,28 @@ fn mcp_server_exposes_representative_read_only_analysis_tools() -> Result<(), Bo
     let first = &first["structuredContent"];
     assert_eq!(first["data"]["text"], "fn answer() -> u32 {\n");
     assert_eq!(first["data"]["source"], "buffer");
-    assert_eq!(first["data"]["document_path"], "src/lib.rs");
+    assert!(first["data"].get("document_path").is_none());
     request["offset"] = first["page"]["next_offset"].clone();
     request["revision"] = first["data"]["revision"].clone();
     let last = call_tool(&mut stdin, &mut stdout, 23, "read_symbol", request)?;
     assert_eq!(last["structuredContent"]["data"]["text"], "    42\n}");
-    assert_eq!(last["structuredContent"]["page"]["truncated"], false);
+    assert!(last["structuredContent"].get("page").is_none());
+    let doc = json!({"workspace_root":workspace_root,"loc":"src/lib.rs"});
+    let outline = call_tool(&mut stdin, &mut stdout, 24, "document_symbols", doc.clone())?;
+    assert_eq!(
+        outline["structuredContent"],
+        json!({
+            "data":[{"name":"answer","kind":"fn","at":"1:3"}]
+        })
+    );
+    let mut verbose = doc;
+    verbose["detail"] = json!("full");
+    let outline = call_tool(&mut stdin, &mut stdout, 25, "document_symbols", verbose)?;
+    let result = &outline["structuredContent"];
+    assert_eq!(result["data"][0]["location"]["range"], "1:3-1:9");
+    assert_eq!(result["data"][0]["range"], "1:0-3:1");
+    assert_eq!(result["execution"]["progress_phase"], "completed");
+    assert_eq!(result["page"]["truncated"], false);
 
     drop(stdin);
     wait_for_exit(&mut child, Duration::from_secs(2))?;

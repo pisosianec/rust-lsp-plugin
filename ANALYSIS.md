@@ -6,13 +6,49 @@ Coordinates are zero-based. Columns count UTF-8 bytes. MCP returns a point
 as `"110:4"` and a range as `"110:4-110:12"` with an exclusive end.
 Pass a returned range directly to `range` or as an item in `selections`.
 In a `position` field the same string selects its start. For a declaration
-use the identifier's `location.range`, since the full `range` can begin
-with comments.
+use the identifier's `at`, since the full range can begin with comments.
 
 Clients that previously read `range.start.line` must parse the string or
 pass it through unchanged. Inputs still accept `{line, character}` points
 and `{start, end}` ranges. The analyzer can clamp out-of-line point columns.
 Expression selections and preview ranges are checked against UTF-8 boundaries.
+
+## Compact responses
+
+Every tool defaults to `"detail":"compact"`. Set `"detail":"full"` on the
+outer request to read the previous format, including in a batch. This
+selects the response shape independently of `full` on status or graph
+queries and `compact` on references. Both views share the same snapshots,
+limits, page boundaries and error handling. No cross-request cache is needed.
+
+* Use `loc` in place of `document_path`. Supply a path alone for file
+  operations. Point queries accept `path>line:byte` or `path>range` and
+  use the first endpoint. For expression hover, pass a separate `range`.
+  Action tools take both endpoints or expand a point to an empty range.
+  Use only one path and selection. Use `document_path` for literal file
+  names containing `>` without coordinates.
+* `definitions`, `type_definitions` and `implementations` return location
+  strings. Workspace symbols, related tests with locations and call targets
+  use `loc`. Within a file, `at` is the identifier position. Symbol kinds
+  include `fn`, `mod`, `const` and `var`. Methods remain distinct.
+* Compact responses omit routine completion, finished pages and repeated
+  selectors. A missing source and version on a document read means saved
+  text. Open buffers keep their source and version. Preview edits, revision
+  keys, limitations, incomplete results and continuation cursors remain visible.
+
+For example, a definition result can feed a references request.
+
+```json
+{"data":["src/lib.rs>1:3-1:9"]}
+```
+
+```json
+{"workspace_root":"D:/demo","loc":"src/lib.rs>1:3-1:9"}
+```
+
+```json
+{"data":{"src/lib.rs":["1:3-1:9","5:4-5:10"]}}
+```
 
 ## Choosing a tool
 
@@ -21,10 +57,10 @@ Expression selections and preview ranges are checked against UTF-8 boundaries.
 | Where is a symbol or its type defined? | `definitions` and `type_definitions` return file locations. |
 | What is this expression? | Give `hover` either `position` or a nonempty `range`. |
 | What do several points resolve to? | `batch` accepts 1–32 mixed queries under one workspace root. Each has a method, document path, position or hover range, and optional page. Results follow input order. Any failure fails the batch. |
-| What does a file contain? | `document_symbols` returns a flat outline with name selection, full range and, when available, depth, detail and parent. |
+| What does a file contain? | `document_symbols` gives name, kind, `at` and nested depth. Parents already visible in the outline are omitted. Use `detail: "full"` for name and declaration ranges, parent and analyzer detail. |
 | What does one declaration do? | Use [`read_symbol`](#reading-a-declaration) for the source including attached comments and attributes. |
-| Who calls this and what does it call? | `call_hierarchy` accepts `incoming`, `outgoing` or the default `both` as direction. Each edge contains caller, callee and call sites in the caller. Up to eight prepared roots, indicated by `roots_truncated`. Long site lists continue in groups of 64. |
-| Where is it referenced? | `references` includes the declaration. Set `compact: true` for file groups, enclosing symbols and source lines. Paging counts hits, with at most 100 hits and 16 files. Each snippet flags truncation. Grouping requires extra requests per file. |
+| Who calls this and what does it call? | `call_hierarchy` groups by `root`. Use `in` (incoming), `out` (outgoing) or the default `both`. Long names still work. Each peer's `sites` are ranges in the caller. Up to eight prepared roots, indicated by `roots_truncated`. Long site lists continue in groups of 64. |
+| Where is it referenced? | `references` maps file paths to ranges including the declaration. Set `compact: true` for `at`, enclosing symbols and source lines. This option requires extra requests per file and limits pages to 100 hits and 16 files. Each snippet flags truncation. |
 | What implements this? | Start with `implementations` in default `fast` mode. For local implementations, set `mode: "extended"`. Inspect `limitations` even when the page is complete. |
 | What did the macro generate? | `expand_macro` returns the macro name and an expansion page, or null. Optional case-sensitive literal `search` filters lines and prefixes their original zero-based numbers. Offsets then address that filtered text. |
 | What tests reference the point? | `related_tests` returns static candidates with labels, kinds and available locations. It can miss indirect or generated calls. No tests run. |
@@ -39,8 +75,8 @@ Example batch arguments
   "workspace_root": "D:/demo",
   "items": [
     {"method":"hover","document_path":"src/lib.rs","range":"4:8-4:17"},
-    {"method":"definitions","document_path":"src/main.rs","position":"7:12"},
-    {"method":"type_definitions","document_path":"src/lib.rs","position":"4:8"}
+    {"method":"definitions","loc":"src/main.rs>7:12"},
+    {"method":"type_definitions","loc":"src/lib.rs>4:8"}
   ]
 }
 ```
@@ -48,7 +84,7 @@ Example batch arguments
 ### Reading a declaration
 
 Pass an exact outline name or a point on the declaration name. For duplicate
-names pass `location.range` from `document_symbols` as `position`.
+names pass `at` from `document_symbols` as `position`.
 The analyzer's full declaration range includes attached line, block and doc
 comments and outer attributes. Flat symbol lists lack a reliable body range.
 
@@ -108,16 +144,17 @@ call. The error identifies the zero-based input index when available.
 Larger results page by diagnostic across files. Follow `page.next_offset`
 while truncated. A complete first page omits `page`.
 
-* Use `document_path` instead of `document_paths` for the original single-file
-  response with `data.source`, `data.version`, `data.reliable` and `data.items`.
-  Only this form accepts `expected_version`.
+* Use `document_path` or a bare `loc` for one file. A clean saved file can
+  return `{"errors":0,"reliable":true}`. Findings appear in `items`.
+  Only the single-file request accepts `expected_version`. Add `detail: "full"`
+  for the original `data.source`, `data.version`, `data.reliable` and `data.items`.
 * Both forms count native analyzer errors before filtering by `severity`
   (error, warning, information or hint) and exact string `code`. A filter
   can hide all items even when `errors` is positive. Set `related: false`
   to omit related documents and messages. A directly requested report takes
   precedence over related copies. Cargo and Clippy checks remain separate.
 * Supply `expected_version` to require a particular private buffer version for
-  diagnostics, assists or SSR. Saved files have a null version. A mismatched
+  diagnostics, assists or SSR. Saved versions are null or omitted. A mismatched
   snapshot, stale version, cancelled request, health transition, incomplete
   report or missing local crate cannot establish a clean result. Status
   interpretation is conservative for unknown server formats. The analyzer
@@ -151,9 +188,9 @@ Cargo and Clippy workflow. See [Cargo settings](README.md#workspace-cargo-settin
 
 ## Limits and failures
 
-Paged payloads have `data`, `execution` and `page`. Use the same arguments
-and set `offset` to `page.next_offset` while `page.truncated` is true.
-Complete short legacy calls can omit page metadata. `limit` is in items
+Use the same arguments and set `offset` to `page.next_offset` while
+`page.truncated` is true. An absent page means no further results for
+this request. Paging counts rows before grouping. `limit` is in items
 (default 100, maximum 500, 128 KiB per collection before shortening paths) or UTF-8 bytes (default
 16 KiB, maximum 64 KiB, full status defaults to 64 KiB). A text page ends
 at a character boundary. Oversized indivisible items return errors.

@@ -1248,6 +1248,7 @@ async fn mcp_connections_share_only_saved_analysis() -> Result<(), Box<dyn Error
     };
     let query = json!({
         "workspace_root": root, "document_path": caller,
+        "detail": "full",
         "position": { "line": 0, "character": 12 }
     });
     a.tool("open_document", edit("fn a() {}")).await;
@@ -1410,23 +1411,20 @@ async fn real_analyzer_keeps_concurrent_diagnostic_views_private() -> Result<(),
         b.tool("diagnostics", doc.clone())
     );
     for report in [&clean, &broken] {
-        assert_eq!(report["data"]["source"], "buffer");
-        assert_eq!(report["data"]["version"], 0);
+        assert_eq!(report["source"], "buffer");
+        assert_eq!(report["version"], 0);
     }
-    assert_eq!(clean["data"]["reliable"], true);
-    assert_eq!(clean["data"]["errors"], 0);
-    assert_eq!(broken["data"]["reliable"], true);
-    assert_eq!(broken["data"]["errors"], 1);
+    assert_eq!(clean["reliable"], true);
+    assert_eq!(clean["errors"], 0);
+    assert_eq!(broken["reliable"], true);
+    assert_eq!(broken["errors"], 1);
     a.tool("close_document", doc.clone()).await;
-    assert_eq!(
-        b.tool("diagnostics", doc.clone()).await["data"],
-        broken["data"]
-    );
+    assert_eq!(b.tool("diagnostics", doc.clone()).await, broken);
     b.tool("close_document", doc.clone()).await;
     let restored = a.tool("diagnostics", doc).await;
-    assert_eq!(restored["data"]["source"], "saved");
-    assert_eq!(restored["data"]["reliable"], true);
-    assert_eq!(restored["data"]["errors"], 2);
+    assert!(restored.get("source").is_none());
+    assert_eq!(restored["reliable"], true);
+    assert_eq!(restored["errors"], 2);
     assert_eq!(fs::read_to_string(&path)?, saved);
     a.disconnect().await;
     b.disconnect().await;

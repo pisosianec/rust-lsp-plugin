@@ -31,7 +31,7 @@ struct MacroInput {
 struct ReferencesInput {
     #[serde(flatten)]
     at: PositionPage,
-    /// Group by file with positions, enclosing symbols and source excerpts.
+    /// Include enclosing symbols and source excerpts instead of plain ranges.
     #[serde(default)]
     compact: bool,
 }
@@ -224,7 +224,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "List all uses and the declaration. Compact groups by file with source lines. For direct callers and callees use call_hierarchy.",
+        description = "List uses and declaration by file. compact=true adds source excerpts. For callers and callees use call_hierarchy.",
         output_schema = rmcp::handler::server::tool::cached_schema_for_type::<Paged<Vec<references::Reference>>>(),
         annotations(
             title = "References",

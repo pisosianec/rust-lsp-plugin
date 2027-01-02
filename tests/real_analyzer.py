@@ -17,7 +17,8 @@ def encode(value):
 
 
 def start_line(item):
-    start, end = item["range"].split("-")
+    span = item.rsplit(">", 1)[1] if isinstance(item, str) else item["range"]
+    start, end = span.split("-")
     first, last = (tuple(map(int, point.split(":"))) for point in (start, end))
     assert len(first) == len(last) == 2 and first <= last
     return first[0]
@@ -185,12 +186,16 @@ def measure(binary, baseline):
         assert names == expected and len(listing["tools"]) == len(expected), names ^ expected
         print("tools", len(names), "input bytes", sum(len(encode(t["inputSchema"])) for t in listing["tools"]))
         hits = bench("cold", lambda: c.call("definitions", **cli), 1)
-        assert any("Core" in Path(x["document_path"]).parts for x in hits["data"]), hits
+        def target(row):
+            return Path(row.rsplit(">", 1)[0] if isinstance(row, str) else row["document_path"])
+        assert any("Core" in target(x).parts for x in hits["data"]), hits
         bench("hover", lambda: c.call("hover", **provider))
         bench("definitions", lambda: c.call("definitions", **cli))
         refs = bench("references", lambda: c.call("references", **provider))
-        print("references", len(refs["data"]))
-        assert len(refs["data"]) == 29
+        groups = refs["data"]
+        count = sum(map(len, groups.values())) if isinstance(groups, dict) else len(groups)
+        print("references", count)
+        assert count == 29
         status = dict(document_path=macro["document_path"])
         bench("status", lambda: c.call("analyzer_status", **status))
         items = [provider, cli] * 4
@@ -207,12 +212,12 @@ def measure(binary, baseline):
             batch = bench("batch", lambda: c.call("batch", items=[dict(method="hover", **item) for item in items]))
             assert [r["data"] for r in batch["data"]] == [r["data"] for r in singles]
             compact = bench("compact", lambda: c.call("references", compact=True, **provider))
-            assert sum(len(f["references"]) for f in compact["data"]) == len(refs["data"])
+            assert sum(map(len, compact["data"].values())) == count
             bench("full", lambda: c.call("analyzer_status", full=True, **status))
             for mode, expected_heads in expected_impls(root).items():
                 res = bench(mode, lambda: c.call("implementations", mode=mode, **provider), 3)
                 print(mode, len(res["data"]), res.get("limitations"))
-                actual = {(root / r["document_path"], start_line(r)) for r in res["data"]}
+                actual = {(root / target(r), start_line(r)) for r in res["data"]}
                 assert len(res["data"]) == len(actual) and actual == expected_heads, actual ^ expected_heads
             expansion = bench("diesel", lambda: c.call("expand_macro", **macro), 3)
             print("expansion", expansion["page"], expansion["data"]["total_lines"])
@@ -313,22 +318,40 @@ def fixture(binary, root):
         assert any(item["name"] == "Provider" for item in symbols)
         tree = c.call("view_syntax_tree", limit=100, **doc)
         assert tree["data"]["tree"] and tree["page"]["next_offset"] == 100
-        edges = c.call("call_hierarchy", **middle)["data"]
+        edges = c.call("call_hierarchy", detail="full", **middle)["data"]
         assert any(r["from"]["name"] == "top" for r in edges), edges
         assert any(r["to"]["name"] == "leaf" and len(r["from_ranges"]) == 2 for r in edges), edges
         assert all(isinstance(site, str) for edge in edges for site in edge["from_ranges"])
+        group, = c.call("call_hierarchy", **middle)["data"]
+        assert group["root"]["name"] == "middle" and group["root"]["kind"] == "fn"
+        assert any(s["name"] == "top" for s in group["in"])
+        assert any(s["name"] == "leaf" and len(s["sites"]) == 2 for s in group["out"])
+        for side in ("in", "out"):
+            single, = c.call("call_hierarchy", direction=side, loc=group["root"]["loc"])["data"]
+            assert single == {"root":group["root"], side:group[side]}
+        leaf = next(s["loc"] for s in group["out"] if s["name"] == "leaf")
+        refs = c.call("references", loc=leaf)["data"]
+        assert set(refs) == {"src/lib.rs", "src/extra.rs"}
+        assert all(isinstance(r, str) for ranges in refs.values() for r in ranges)
+        assert c.call("read_symbol", loc=leaf)["data"]["text"].startswith("fn leaf")
         assert c.call("document_symbols", limit=3, **doc)["page"]["next_offset"] == 3
-        outline = c.call("document_symbols", document_path="src/extra.rs")["data"]
+        outline = c.call("document_symbols", document_path="src/extra.rs", detail="full")["data"]
         location = next(entry["location"] for entry in outline if entry["name"] == "more")
         read = c.call("read_symbol", document_path=location["document_path"], position=location["range"])
         assert read["data"]["text"] == documented and start_line(read["data"]) == 2
+        short, = c.call("document_symbols", loc="src/extra.rs")["data"]
+        assert short == dict(name="more", kind="fn", at=location["range"].split("-")[0])
+        assert c.call("read_symbol", position=short["at"], loc="src/extra.rs") == read
         lookup = dict(document_path="src/extra.rs", symbol="more")
         first_page = c.call("read_symbol", limit=40, **lookup)
         assert first_page["data"]["text"] == documented.splitlines(keepends=True)[0], first_page
         continuation = dict(offset=first_page["page"]["next_offset"], revision=first_page["data"]["revision"])
         rest = c.call("read_symbol", **lookup, **continuation)
         assert first_page["data"]["text"] + rest["data"]["text"] == documented
-        assert rest["data"]["document_path"] == "src/extra.rs" and not rest["page"]["truncated"]
+        assert "document_path" not in rest["data"] and "page" not in rest
+        assert "symbol" not in rest["data"] and "source" not in rest["data"]
+        verbose = c.call("read_symbol", detail="full", **lookup, **continuation)
+        assert verbose["data"]["document_path"] == "src/extra.rs" and not verbose["page"]["truncated"]
         assert c.call("read_symbol", **middle)["data"]["text"].startswith("pub fn middle")
         rejected(lambda: c.call("read_symbol", symbol="Provider", **doc), "invalid_input")
         assert c.call("read_symbol", symbol="Provider", **provider)["data"]["text"].startswith("pub trait Provider")
@@ -347,20 +370,23 @@ def fixture(binary, root):
         rejected(lambda: c.call("hover", range=dict(span, end=f"{line}:{col+4}"), **doc), "invalid_input")
         mixed = c.call("batch", items=[
             dict(method="hover", range=f"{start}-{line}:{col+7}", **doc),
-            dict(method="definitions", **local),
-            dict(method="type_definitions", **local),
+            dict(method="definitions", loc=f"src/lib.rs>{start}"),
+            dict(method="type_definitions", loc=f"src/lib.rs>{start}"),
         ])["data"]
         assert mixed[0]["data"] == hover["data"] and mixed[1]["data"] and mixed[2]["data"]
+        assert start_line(mixed[2]["data"][0]) == 15
+        assert all("execution" not in item and "page" not in item for item in mixed)
         rejected(lambda: c.call("batch", items=[dict(method="hover", **local)] * 33), "invalid_input")
         for method in ("view_hir", "view_mir"):
             result = c.call(method, **point(source, "leaf(1)", "leaf"))["data"]["text"]
             assert "leaf" in result, result[:250]
         tests = c.call("related_tests", **middle)["data"]
-        assert any("direct" in t["label"] and t["location"] for t in tests), tests
+        assert any("direct" in t["label"] and t["loc"] for t in tests), tests
         assert "digraph" in c.call("view_crate_graph", format="dot")["data"]["dot"]
         print("navigation, UTF-8, related tests and IR passed")
-        clean = c.call("diagnostics", **doc)["data"]
+        clean = c.call("diagnostics", **doc)
         assert clean["reliable"] and clean["errors"] == 0, clean
+        assert c.call("diagnostics", loc="src/lib.rs", severity="error") == {"errors":0, "reliable":True}
         paths = ["src/lib.rs", "src/extra.rs"]
         batch = dict(document_paths=paths, severity="error")
         empty = {"checked": 2, "errors": 0, "reliable": True}
@@ -404,12 +430,12 @@ def fixture(binary, root):
         assert one["data"]["items"] == [selected_call], one
         rejected(lambda: c.call("ssr", selections=[{"start":"1:0", "end":"1:0"}], **ssr), "invalid_input")
         assert c.call("open_document", text=BROKEN, **doc)["data"]["version"] == 0
-        report = c.call("diagnostics", expected_version=0, severity="error", **doc)["data"]
-        print("buffer", report["reliable"], [(i["code"], i["message"][:60]) for i in report["items"]])
+        report = c.call("diagnostics", expected_version=0, severity="error", **doc)
+        print("buffer", report["reliable"], [(i.get("code"), i["message"][:60]) for i in report["items"]])
         assert report["reliable"] and report["errors"] and report["version"] == 0, report
         assert all(isinstance(item["range"], str) for item in report["items"])
-        code = next(i["code"] for i in report["items"] if i["code"])
-        filtered = c.call("diagnostics", code=code, severity="error", **doc)["data"]["items"]
+        code = next(i["code"] for i in report["items"] if i.get("code"))
+        filtered = c.call("diagnostics", code=code, severity="error", **doc)["items"]
         assert filtered and all(i["code"] == code and i["severity"] == "error" for i in filtered)
         for line, token, title in [
             (1, "Needed", "Import"),
@@ -419,7 +445,7 @@ def fixture(binary, root):
         ]:
             cursor = f"{line}:{BROKEN.splitlines()[line].index(token)}"
             arguments = dict(range={"start":cursor, "end":cursor}, **doc)
-            actions = c.call("code_actions", expected_version=0, **arguments)["data"]["items"]
+            actions = c.call("code_actions", expected_version=0, loc=f"src/lib.rs>{cursor}")["data"]["items"]
             print(token, [a["title"] for a in actions][:15])
             selected = next(
                 (a for a in actions if title.lower() in a["title"].lower() and "action_id" in a),
@@ -432,21 +458,21 @@ def fixture(binary, root):
         assert c.call("replace_document", text=FIXTURE, **doc)["data"]["version"] == 1
         rejected(lambda: c.call("resolve_code_action", **resolve), "invalid_input", "not_ready")
         rejected(lambda: c.call("diagnostics", expected_version=0, **doc), "invalid_input", "not_ready")
-        fixed = c.call("diagnostics", expected_version=1, **doc)["data"]
+        fixed = c.call("diagnostics", expected_version=1, **doc)
         assert fixed["reliable"] and fixed["errors"] == 0, fixed
         changed = c.call("change_document", text=BROKEN, version=2, **doc)
         assert changed["data"]["version"] == 2
-        assert c.call("diagnostics", expected_version=2, **doc)["data"]["errors"]
+        assert c.call("diagnostics", expected_version=2, **doc)["errors"]
         c.call("close_document", **doc)
-        assert c.call("diagnostics", **doc)["data"]["source"] == "saved"
+        assert c.call("diagnostics", detail="full", **doc)["data"]["source"] == "saved"
         assert c.call("rebuild_proc_macros")["data"] is None
         assert c.call("reload_workspace")["data"] is None
         assert original == (source.read_bytes(), other.read_bytes())
         print("diagnostics, stale checks and read-only previews passed")
     (root / "rust-analyzer.toml").write_text("[diagnostics]\nenable = false\n", encoding="utf-8")
     with Client(binary, root) as c:
-        disabled = c.call("diagnostics", **doc)["data"]
-        assert not disabled["reliable"], disabled
+        disabled = c.call("diagnostics", **doc)
+        assert not disabled["reliable"] and disabled["incomplete_reason"], disabled
         disabled_batch = c.call("diagnostics", **batch)
         assert not disabled_batch["reliable"] and disabled_batch["checked"] == 2
         assert all(f["incomplete_reason"] for f in disabled_batch["files"])

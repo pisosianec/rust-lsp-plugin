@@ -42,7 +42,7 @@ struct SourceInput {
     document: DocumentInput,
     /// Exact document_symbols name. Add position if the name is ambiguous.
     symbol: Option<String>,
-    /// Point on the declaration name or location.range from document_symbols.
+    /// Name position (at from document_symbols).
     position: Option<TextPosition>,
     /// Copy data.revision when continuing a page.
     revision: Option<String>,
@@ -96,7 +96,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Outline one file. Pass location.range as position to read_symbol for a declaration, or call_hierarchy for calls.",
+        description = "Outline a file. Pass at as position to read_symbol or call_hierarchy. detail=full includes name and declaration ranges.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -152,7 +152,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Trace a function's direct callers (incoming) or callees (outgoing). Use references for non-call uses. Sites in from_ranges belong to the caller.",
+        description = "Trace direct callers (in) and callees (out) by root. sites belong to the caller. Use references for non-call uses.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

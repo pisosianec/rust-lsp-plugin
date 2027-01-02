@@ -1,6 +1,7 @@
 //! MCP server runtime scaffolding built on `rmcp`.
 
 mod cargo_settings;
+mod compact;
 mod diagnostics;
 mod error;
 mod extensions;
@@ -204,12 +205,8 @@ impl RustAnalyzerMcpServer {
             + Self::extensions_router()
             + Self::navigation_router()
             + Self::inspect_router();
-        // rmcp repeats nested documentation in every tool. Retain the schema
-        // constraints and input guidance, omit redundant output prose.
         for route in routes.map.values_mut() {
-            if let Some(schema) = &mut route.attr.output_schema {
-                schema::compact_output(Arc::make_mut(schema));
-            }
+            compact::describe(&mut route.attr);
         }
         routes
     }
@@ -973,8 +970,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
             request.name.as_ref(),
             "open_document" | "change_document" | "replace_document" | "close_document"
         );
-        let requested_root = paths::resolve_request(&mut request)?;
-        let batch = request.name == "batch";
+        let (requested_root, view) = compact::View::parse(&mut request)?;
         let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
@@ -987,7 +983,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
                 }
                 Err(ServerError::cancelled("tool call cancelled").into())
             }
-            result = paths::respond(requested_root, batch, self.tool_router.call(call)) => result,
+            result = paths::respond(requested_root, view, self.tool_router.call(call)) => result,
         }
     }
 
@@ -1004,7 +1000,7 @@ impl ServerHandler for RustAnalyzerMcpServer {
             protocol_version: ProtocolVersion::default(),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             instructions: Some(
-                "Call warm_workspace once per absolute workspace_root and continue work. Use relative document paths. Ranges are zero-based line:byte-line:byte (UTF-8, end exclusive). Pass a range as position to use its start."
+                "Call warm_workspace once per absolute workspace_root and continue work. Use relative paths. loc = path>line:byte[-line:byte], zero-based UTF-8, end exclusive. A range as position selects its start. at = name position. Follow page.next_offset if present. detail=full restores full metadata and ungrouped locations."
                     .into(),
             ),
             server_info: rmcp::model::Implementation::from_build_env(),

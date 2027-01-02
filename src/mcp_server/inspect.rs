@@ -194,7 +194,7 @@ impl RustAnalyzerMcpServer {
     }
 
     #[tool(
-        description = "Resolve symbol definitions.",
+        description = "Resolve symbol definitions. Pass returned locations as loc to other tools.",
         output_schema = rmcp::handler::server::tool::cached_schema_for_type::<Paged<Vec<DocumentLocation>>>(),
         annotations(
             title = "Definitions",

@@ -20,20 +20,21 @@ pub(super) fn record_root(root: &Path) {
 
 pub(super) async fn respond(
     requested: Option<PathBuf>,
-    batch: bool,
+    view: compact::View,
     call: impl Future<Output = Result<CallToolResult, ErrorData>>,
 ) -> Result<CallToolResult, ErrorData> {
     RESPONSE_ROOT
         .scope(OnceCell::new(), async {
             let mut result = call.await;
             RESPONSE_ROOT.with(|slot| {
-                if let (Some(canonical), Some(requested)) = (slot.get(), requested.as_deref()) {
-                    let roots = Roots {
+                let roots = slot
+                    .get()
+                    .zip(requested.as_deref())
+                    .map(|(canonical, requested)| Roots {
                         canonical,
                         requested,
-                    };
-                    relativize_result(roots, batch, &mut result)?;
-                }
+                    });
+                present_result(roots, &view, &mut result)?;
                 result
             })
         })
@@ -164,20 +165,26 @@ fn project(root: Roots<'_>, value: &mut Value) -> bool {
     changed
 }
 
-fn relativize_result(
-    root: Roots<'_>,
-    batch: bool,
+fn present_result(
+    root: Option<Roots<'_>>,
+    view: &compact::View,
     result: &mut Result<CallToolResult, ErrorData>,
 ) -> Result<(), ServerError> {
     match result {
         Ok(result) => {
-            if let Some(data) = &mut result.structured_content
-                && project(root, data)
-            {
+            if let Some(data) = &mut result.structured_content {
+                let changed = root.is_some_and(|root| project(root, data));
+                if !view.full {
+                    let document = view.document.as_deref();
+                    let short = root.and_then(|r| relative(r, Path::new(document?)));
+                    view.render(data, short.as_deref().or(document));
+                } else if !changed {
+                    return Ok(());
+                }
                 // The single JSON text fallback must agree with structuredContent.
                 let text = data.to_string();
                 // A sibling path with many parent components can grow.
-                let budget = if batch {
+                let budget = if view.tool == "batch" {
                     384 * 1024
                 } else {
                     query::RESPONSE_BUDGET
@@ -191,7 +198,7 @@ fn relativize_result(
             }
         }
         Err(error) => {
-            if let Some(data) = &mut error.data {
+            if let (Some(root), Some(data)) = (root, &mut error.data) {
                 project(root, data);
             }
         }

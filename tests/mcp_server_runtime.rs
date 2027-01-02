@@ -132,8 +132,35 @@ fn mcp_server_starts_serves_requests_and_exits_when_stdio_closes() -> Result<(),
         }
         if tool["name"] == "references" {
             assert!(tool["outputSchema"]["properties"]["page"].is_object());
+            assert_eq!(
+                tool["outputSchema"]["definitions"]["PageMetadata"]["properties"]["next_offset"]["type"],
+                json!(["integer", "null"])
+            );
         }
         let props = &tool["inputSchema"]["properties"];
+        assert_eq!(props["detail"]["default"], "compact", "{}", tool["name"]);
+        if props["document_path"].is_object() {
+            assert_eq!(props["loc"]["type"], "string", "{}", tool["name"]);
+            let required = tool["inputSchema"]["required"].as_array().unwrap();
+            assert!(
+                !required
+                    .iter()
+                    .any(|k| k == "document_path" || k == "position" || k == "range")
+            );
+        }
+        if tool["name"] == "batch" {
+            assert_eq!(
+                tool["inputSchema"]["definitions"]["Item"]["properties"]["loc"]["type"],
+                "string"
+            );
+        }
+        if tool["name"] != "rename_symbol" {
+            assert!(
+                tool["outputSchema"]["definitions"]
+                    .get("WorkspaceEditSummary")
+                    .is_none()
+            );
+        }
         if tool["name"] != "analyzer_metrics" {
             assert!(props["workspace_root"].is_object(), "{}", tool["name"]);
         }
